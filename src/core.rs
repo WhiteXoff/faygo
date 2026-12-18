@@ -61,16 +61,19 @@ fn ensure_embedded_core() -> Result<PathBuf, String> {
 
 #[cfg(windows)]
 pub(crate) fn win_is_elevated() -> bool {
-    use std::os::windows::process::CommandExt;
-    let Ok(out) = Command::new("whoami")
-        .args(["/groups"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return false;
-    };
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.contains("S-1-16-12288") || s.contains("S-1-16-16384")
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        use std::os::windows::process::CommandExt;
+        let Ok(out) = Command::new("whoami")
+            .args(["/groups"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        let s = String::from_utf8_lossy(&out.stdout);
+        s.contains("S-1-16-12288") || s.contains("S-1-16-16384")
+    })
 }
 
 #[cfg(windows)]
@@ -285,8 +288,21 @@ pub(crate) fn win_check_update_meta() -> Result<UpdateCandidate, String> {
 }
 
 #[cfg(windows)]
-fn fetch_exe_bytes(url: &str, expected_len: Option<u64>) -> Result<Vec<u8>, String> {
-    let resp = http_agent()
+fn download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .build()
+}
+
+#[cfg(windows)]
+fn fetch_exe_bytes(
+    url: &str,
+    expected_len: Option<u64>,
+    on_progress: &dyn Fn(u64, u64),
+) -> Result<Vec<u8>, String> {
+    let resp = download_agent()
         .get(url)
         .set("User-Agent", UA)
         .call()
@@ -295,12 +311,29 @@ fn fetch_exe_bytes(url: &str, expected_len: Option<u64>) -> Result<Vec<u8>, Stri
     if ct.contains("text/html") {
         return Err("сервер вернул HTML вместо exe".into());
     }
-    let cap = expected_len.unwrap_or(25 * 1024 * 1024) as usize;
+    let header_len = resp
+        .header("content-length")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let total = expected_len.or(header_len).unwrap_or(0);
+    let cap = (total.min(150 * 1024 * 1024)) as usize;
     let mut data = Vec::with_capacity(cap);
-    resp.into_reader()
-        .take(150 * 1024 * 1024)
-        .read_to_end(&mut data)
-        .map_err(|e| format!("read update: {e}"))?;
+    let mut reader = resp.into_reader().take(150 * 1024 * 1024);
+    let mut buf = [0u8; 64 * 1024];
+    let mut last_report = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read update: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        let cur = data.len() as u64;
+        if cur - last_report >= 512 * 1024 || (total > 0 && cur >= total) {
+            last_report = cur;
+            on_progress(cur, total);
+        }
+    }
     if data.len() < 1_000_000 || &data[..2] != b"MZ" {
         return Err("скачанный файл не является корректным PE/exe".into());
     }
@@ -313,21 +346,23 @@ fn fetch_exe_bytes(url: &str, expected_len: Option<u64>) -> Result<Vec<u8>, Stri
 }
 
 #[cfg(windows)]
-pub(crate) fn win_download_and_apply_update<F: FnOnce()>(
+pub(crate) fn win_download_and_apply_update<F: FnOnce(), P: Fn(u64, u64)>(
     cand: &UpdateCandidate,
     stop_daemon: F,
+    on_progress: P,
 ) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let new_exe = cur_exe.with_extension("exe.new");
     let old_exe = cur_exe.with_extension("exe.old");
 
-    let data = match fetch_exe_bytes(&cand.primary_url, Some(cand.size)) {
+    let data = match fetch_exe_bytes(&cand.primary_url, Some(cand.size), &on_progress) {
         Ok(d) => d,
         Err(e) => {
             if let Some(fb) = &cand.fallback_url {
                 log_line(&format!("primary update download failed ({e}), trying Google Drive"));
-                fetch_exe_bytes(fb, None).map_err(|e2| format!("{e}; fallback: {e2}"))?
+                fetch_exe_bytes(fb, None, &on_progress)
+                    .map_err(|e2| format!("{e}; fallback: {e2}"))?
             } else {
                 return Err(e);
             }
@@ -647,44 +682,48 @@ pub(crate) fn validate_header_hwid(raw: &str) -> Result<Option<String>, String> 
 }
 
 pub(crate) fn default_hwid() -> String {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        if let Ok(out) = Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                "/v",
-                "MachineGuid",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+    static HWID: OnceLock<String> = OnceLock::new();
+    HWID.get_or_init(|| {
+        #[cfg(windows)]
         {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                if line.contains("MachineGuid") {
-                    if let Some(val) = line.split_whitespace().last() {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            return trimmed.to_string();
+            use std::os::windows::process::CommandExt;
+            if let Ok(out) = Command::new("reg")
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                    "/v",
+                    "MachineGuid",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    if line.contains("MachineGuid") {
+                        if let Some(val) = line.split_whitespace().last() {
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() {
+                                return trimmed.to_string();
+                            }
                         }
                     }
                 }
             }
+            return std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "faygo-windows-default".into());
         }
-        return std::env::var("COMPUTERNAME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "faygo-windows-default".into());
-    }
-    #[cfg(unix)]
-    {
-        fs::read_to_string("/etc/machine-id")
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "faygo-linux-default".into())
-    }
+        #[cfg(unix)]
+        {
+            fs::read_to_string("/etc/machine-id")
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "faygo-linux-default".into())
+        }
+    })
+    .clone()
 }
 
 pub(crate) fn auth_headers() -> Result<(String, String), String> {
@@ -1463,7 +1502,7 @@ impl Engine {
 
         let _ = fs::create_dir_all(logs_dir());
         let sb_log = logs_dir().join("sing-box.log");
-        if fs::metadata(&sb_log).map(|m| m.len()).unwrap_or(0) > 5 * 1024 * 1024 {
+        if fs::metadata(&sb_log).map(|m| m.len()).unwrap_or(0) > 0 {
             let old = logs_dir().join("sing-box.log.old");
             let _ = fs::remove_file(&old);
             let _ = fs::rename(&sb_log, &old);

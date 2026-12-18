@@ -318,6 +318,9 @@ struct App {
     auth_key_buf: String,
     auth_hwid_buf: String,
     auth_status: Option<(bool, String)>,
+    has_auth: bool,
+    auth_summary_cache: String,
+    default_hwid_cache: String,
     core_path: String,
     log_lines: Vec<String>,
     logs_text: String,
@@ -379,6 +382,9 @@ impl App {
             auth_key_buf,
             auth_hwid_buf,
             auth_status: None,
+            has_auth: core::auth_headers().is_ok(),
+            auth_summary_cache: core::auth_summary(),
+            default_hwid_cache: core::default_hwid(),
             core_path,
             log_lines: Vec::new(),
             logs_text: String::new(),
@@ -629,20 +635,20 @@ impl App {
                     hw
                 ));
             }
-            let sb_err = core::read_tail(&core::logs_dir().join("sing-box.stderr"), 150);
+            let fg_log = core::read_tail(&core::logs_dir().join("faygo.log"), 45);
+            if !fg_log.is_empty() {
+                out.push("--- faygo log ---".into());
+                out.extend(fg_log);
+            }
+            let sb_err = core::read_tail(&core::logs_dir().join("sing-box.stderr"), 25);
             if !sb_err.is_empty() {
                 out.push("--- sing-box stderr ---".into());
                 out.extend(sb_err);
             }
-            let sb_log = core::read_tail(&core::logs_dir().join("sing-box.log"), 200);
+            let sb_log = core::read_tail(&core::logs_dir().join("sing-box.log"), 45);
             if !sb_log.is_empty() {
                 out.push("--- sing-box log ---".into());
                 out.extend(sb_log);
-            }
-            let fg_log = core::read_tail(&core::logs_dir().join("faygo.log"), 250);
-            if !fg_log.is_empty() {
-                out.push("--- faygo log ---".into());
-                out.extend(fg_log);
             }
             if out.is_empty() {
                 out.push("(логи пока пустые)".into());
@@ -708,9 +714,36 @@ impl App {
                     if let Some(c) = &ctx {
                         c.request_repaint();
                     }
-                    if let Err(e) =
-                        core::win_download_and_apply_update(&cand, daemon::client_quit_daemon)
-                    {
+                    let last_mark = std::sync::atomic::AtomicU64::new(0);
+                    let tx_prog = tx.clone();
+                    let ctx_prog = ctx.clone();
+                    if let Err(e) = core::win_download_and_apply_update(
+                        &cand,
+                        daemon::client_quit_daemon,
+                        move |cur, total| {
+                            let prev = last_mark.load(std::sync::atomic::Ordering::Relaxed);
+                            let done = total > 0 && cur >= total;
+                            if !done && cur.saturating_sub(prev) < 256 * 1024 {
+                                return;
+                            }
+                            last_mark.store(cur, std::sync::atomic::Ordering::Relaxed);
+                            let cur_mb = cur as f64 / (1024.0 * 1024.0);
+                            let msg = if total > 0 {
+                                let tot_mb = total as f64 / (1024.0 * 1024.0);
+                                let pct = ((cur as f64 / total as f64) * 100.0).min(100.0);
+                                format!("Скачивание обновления: {cur_mb:.1} / {tot_mb:.1} МБ ({pct:.0}%)")
+                            } else {
+                                format!("Скачивание обновления: {cur_mb:.1} МБ...")
+                            };
+                            let _ = tx_prog.send(GuiEvent::UpdateStatus {
+                                busy: true,
+                                msg: Some(msg),
+                            });
+                            if let Some(c) = &ctx_prog {
+                                c.request_repaint();
+                            }
+                        },
+                    ) {
                         core::log_line(&format!("auto-update failed: {e}"));
                         let _ = tx.send(GuiEvent::UpdateStatus {
                             busy: false,
@@ -743,6 +776,12 @@ impl App {
         });
     }
 
+    fn sync_auth_cache(&mut self) {
+        self.has_auth = core::auth_headers().is_ok();
+        self.auth_summary_cache = core::auth_summary();
+        self.default_hwid_cache = core::default_hwid();
+    }
+
     fn save_auth_buffers(&mut self) -> bool {
         match (
             core::validate_header_token(&self.auth_key_buf),
@@ -757,6 +796,7 @@ impl App {
                 };
                 match core::auth_save(&a) {
                     Ok(()) => {
+                        self.sync_auth_cache();
                         self.auth_status = Some((true, "Сохранено в auth.json".into()));
                         self.ui_error = None;
                         self.refresh_profile();
@@ -932,7 +972,7 @@ impl App {
         if d.abs() > 0.01 {
             let alpha = 1.0 - (-10.0 * dt).exp();
             self.conn_anim += d * alpha;
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             self.conn_anim = target;
         }
@@ -1094,7 +1134,7 @@ impl App {
                     }
                 }
 
-                if core::auth_headers().is_err() {
+                if !self.has_auth {
                     egui::Frame::default()
                         .fill(CARD)
                         .stroke(egui::Stroke::new(1.0_f32, ACCENT))
@@ -1126,7 +1166,7 @@ impl App {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.auth_hwid_buf)
                                         .desired_width(280.0)
-                                        .hint_text(format!("по умолчанию: {}", core::default_hwid())),
+                                        .hint_text(format!("по умолчанию: {}", self.default_hwid_cache)),
                                 );
                             });
                             if let Some((ok, msg)) = &self.auth_status {
@@ -1293,7 +1333,7 @@ impl App {
                         let hd = htarget - self.hover_anim;
                         if hd.abs() > 0.01 {
                             self.hover_anim += hd * (1.0 - (-12.0 * dt).exp());
-                            ui.ctx().request_repaint();
+                            ui.ctx().request_repaint_after(Duration::from_millis(33));
                         }
                         let ha = self.hover_anim;
                         if pressed && self.click_ripple.is_none() {
@@ -1390,7 +1430,7 @@ impl App {
                                 })
                                 .collect();
                             p.add(egui::Shape::line(arc_pts, egui::Stroke::new(7.0 + ha * 1.0, ACCENT)));
-                            ui.ctx().request_repaint();
+                            ui.ctx().request_repaint_after(Duration::from_millis(33));
                         } else {
                             let glyph = if is_on { POWER_ICON } else { POWER_OFF };
                             let col_off = TEXT.gamma_multiply(0.9);
@@ -1430,7 +1470,7 @@ impl App {
                                     10.0 + expand * 0.4,
                                     egui::Stroke::new(2.0_f32, col),
                                 );
-                                ui.ctx().request_repaint();
+                                ui.ctx().request_repaint_after(Duration::from_millis(33));
                             } else {
                                 self.click_ripple = None;
                             }
@@ -2105,7 +2145,7 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.auth_hwid_buf)
                                     .desired_width(320.0)
-                                    .hint_text(format!("по умолчанию: {}", core::default_hwid())),
+                                    .hint_text(format!("по умолчанию: {}", self.default_hwid_cache)),
                             );
                         });
                         ui.add_space(6.0);
@@ -2122,9 +2162,10 @@ impl App {
                                 a.hwid = None;
                                 match core::auth_save(&a) {
                                     Ok(()) => {
+                                        self.sync_auth_cache();
                                         self.auth_status = Some((
                                             true,
-                                            format!("HWID сброшен (по умолчанию: {})", core::default_hwid()),
+                                            format!("HWID сброшен (по умолчанию: {})", self.default_hwid_cache),
                                         ));
                                     }
                                     Err(e) => {
@@ -2142,7 +2183,7 @@ impl App {
                             );
                         }
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(core::auth_summary()).size(11.0).color(MUTED));
+                        ui.label(egui::RichText::new(&self.auth_summary_cache).size(11.0).color(MUTED));
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("Core").strong().size(13.0));
                         ui.label(
