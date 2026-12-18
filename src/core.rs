@@ -382,22 +382,58 @@ pub(crate) fn win_download_and_apply_update<F: FnOnce(), P: Fn(u64, u64)>(
     }
 
     let _ = fs::remove_file(&old_exe);
-    if fs::rename(&cur_exe, &old_exe).is_ok() && fs::rename(&new_exe, &cur_exe).is_ok() {
+    let mut swapped = false;
+    for _ in 0..8 {
+        if fs::rename(&cur_exe, &old_exe).is_ok() {
+            let mut moved_new = false;
+            for _ in 0..8 {
+                if fs::rename(&new_exe, &cur_exe).is_ok() {
+                    moved_new = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if moved_new {
+                swapped = true;
+                break;
+            }
+            // Restore previous binary before falling back so the folder never loses faygo.exe.
+            for _ in 0..8 {
+                if fs::rename(&old_exe, &cur_exe).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if swapped {
         let _ = Command::new(&cur_exe).arg("gui").spawn();
         std::process::exit(0);
     }
 
-    let _ = fs::rename(&old_exe, &cur_exe);
-    let src_s = new_exe.display().to_string();
-    let dst_s = cur_exe.display().to_string();
-    let script = format!(
-        "timeout /t 1 /nobreak >nul & move /y \"{src_s}\" \"{dst_s}\" >nul & start \"\" \"{dst_s}\" gui"
+    let src_ps = new_exe.display().to_string().replace('\'', "''");
+    let dst_ps = cur_exe.display().to_string().replace('\'', "''");
+    let old_ps = old_exe.display().to_string().replace('\'', "''");
+    let ps_script = format!(
+        "Start-Sleep -Milliseconds 1200; \
+         for ($i=0; $i -lt 10; $i++) {{ \
+           try {{ \
+             if (Test-Path -LiteralPath '{src_ps}') {{ \
+               if (Test-Path -LiteralPath '{dst_ps}') {{ Move-Item -LiteralPath '{dst_ps}' -Destination '{old_ps}' -Force }}; \
+               Move-Item -LiteralPath '{src_ps}' -Destination '{dst_ps}' -Force; \
+               break \
+             }} \
+           }} catch {{ Start-Sleep -Milliseconds 300 }} \
+         }}; \
+         if (Test-Path -LiteralPath '{dst_ps}') {{ Start-Process -FilePath '{dst_ps}' -ArgumentList 'gui' }}"
     );
-    Command::new("cmd")
-        .args(["/C", &script])
+    Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("spawn updater cmd: {e}"))?;
+        .map_err(|e| format!("spawn updater powershell: {e}"))?;
     std::process::exit(0);
 }
 

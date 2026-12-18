@@ -65,29 +65,45 @@ fn install_fonts(cc: &eframe::CreationContext) {
 
 fn install_theme(cc: &eframe::CreationContext) {
     let mut v = egui::Visuals::dark();
+    v.dark_mode = true;
     v.panel_fill = CARD;
     v.window_fill = CARD;
     v.extreme_bg_color = BG;
+    v.faint_bg_color = CARD2;
     v.override_text_color = Some(TEXT);
     v.selection.bg_fill = ACCENT_DIM;
     v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_BRIGHT);
+    v.window_stroke = egui::Stroke::new(1.0_f32, OFFCUBE);
     let w = &mut v.widgets;
     for s in [
         &mut w.noninteractive,
         &mut w.inactive,
         &mut w.hovered,
         &mut w.active,
+        &mut w.open,
     ] {
-        s.bg_fill = CARD;
-        s.weak_bg_fill = CARD;
-        s.bg_stroke = egui::Stroke::NONE;
+        s.bg_fill = CARD2;
+        s.weak_bg_fill = CARD2;
+        s.bg_stroke = egui::Stroke::new(1.0_f32, OFFCUBE);
         s.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+        s.rounding = egui::Rounding::same(8.0);
     }
-    w.hovered.weak_bg_fill = CARD2;
-    w.active.weak_bg_fill = CARD2;
-    cc.egui_ctx.set_visuals(v);
+    w.noninteractive.bg_fill = CARD;
+    w.noninteractive.weak_bg_fill = CARD;
+    w.noninteractive.bg_stroke = egui::Stroke::NONE;
+    w.hovered.weak_bg_fill = ACCENT_DIM;
+    w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    w.active.weak_bg_fill = ACCENT;
+    w.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_BRIGHT);
+    w.open.weak_bg_fill = CARD2;
+    w.open.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_DIM);
+
+    // Override both Dark and Light theme palettes so Windows Light Mode never washes out controls.
+    cc.egui_ctx.set_theme(egui::Theme::Dark);
+    cc.egui_ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+    cc.egui_ctx.set_visuals_of(egui::Theme::Light, v);
     cc.egui_ctx.style_mut(|s| {
-        s.spacing.button_padding = egui::vec2(10.0, 6.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.text_styles
             .insert(egui::TextStyle::Body.into(), egui::FontId::proportional(14.0));
