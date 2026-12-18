@@ -637,7 +637,11 @@ pub(crate) fn auth_headers() -> Result<(String, String), String> {
 pub(crate) fn auth_summary() -> String {
     let a = auth_load();
     #[cfg(windows)]
-    let tok = a.token.as_deref().or_else(custom_windows_token).unwrap_or("");
+    let tok: &str = a
+        .token
+        .as_deref()
+        .or_else(|| custom_windows_token())
+        .unwrap_or("");
     #[cfg(unix)]
     let tok = a.token.as_deref().unwrap_or("");
     let masked = if tok.is_empty() {
