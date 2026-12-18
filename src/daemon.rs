@@ -884,6 +884,7 @@ pub(crate) fn run() -> i32 {
     } else {
         publish!();
     }
+    core::flush_pending_report_async();
 
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
@@ -956,6 +957,7 @@ pub(crate) fn run() -> i32 {
                     });
                     RuntimeState::clear();
                     core::log_line("disconnected");
+                    core::flush_pending_report_async();
                     state = ConnState::Disconnected { last_error: None };
                     publish!();
                     if let Some(r) = reply {
@@ -1146,6 +1148,12 @@ pub(crate) fn run() -> i32 {
                                 } else {
                                     cur_gate
                                 };
+                                if attempt >= 2 {
+                                    core::queue_diagnostic_report("connect_error");
+                                    if active.is_none() {
+                                        core::flush_pending_report_async();
+                                    }
+                                }
                                 let wait_s = backoff_secs(attempt);
                                 retry_at = Some(Instant::now() + Duration::from_secs(wait_s as u64));
                                 state = ConnState::Reconnecting {
@@ -1156,6 +1164,10 @@ pub(crate) fn run() -> i32 {
                                     reason: err,
                                 };
                             } else {
+                                core::queue_diagnostic_report("connect_error");
+                                if active.is_none() {
+                                    core::flush_pending_report_async();
+                                }
                                 state = ConnState::Disconnected {
                                     last_error: Some(err),
                                 };
@@ -1177,6 +1189,8 @@ pub(crate) fn run() -> i32 {
                     probe_in_flight = false;
                     RuntimeState::clear();
                     core::log_line(&format!("engine exited: {detail}"));
+                    core::queue_diagnostic_report("engine_exited");
+                    core::flush_pending_report_async();
                     if let DesiredState::On { gate_id, tun } = desired {
                         attempt = attempt.saturating_add(1);
                         recent_gate_fails.retain(|(_, ts)| ts.elapsed() < Duration::from_secs(180));
@@ -1306,6 +1320,8 @@ pub(crate) fn run() -> i32 {
                                     if let Some(mut old) = active.take() {
                                         old.stop();
                                     }
+                                    core::queue_diagnostic_report("health_failed");
+                                    core::flush_pending_report_async();
                                     connect_in_flight = true;
                                     let next_name = core::resolve_gate_name(target_gate, None);
                                     state = ConnState::Connecting {

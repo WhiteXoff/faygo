@@ -292,6 +292,7 @@ enum GuiEvent {
     Profile(Result<(i64, String), String>),
     Logs(Vec<String>),
     GatePings(std::collections::HashMap<i64, u32>),
+    ReportResult(Result<String, String>),
     #[cfg(windows)]
     UpdateStatus { busy: bool, msg: Option<String> },
     ActionError(Option<String>),
@@ -326,6 +327,9 @@ struct App {
     logs_text: String,
     logs_copied_at: Option<Instant>,
     last_logs_poll: Instant,
+    log_endpoint_buf: String,
+    report_busy: bool,
+    report_status: Option<(bool, String)>,
     tab: Tab,
     ctx: Arc<Mutex<Option<egui::Context>>>,
     conn_anim: f32,
@@ -353,6 +357,7 @@ impl App {
         }
         let settings = Settings::load();
         let dns_buf = settings.dns.clone().unwrap_or_default();
+        let log_endpoint_buf = settings.log_endpoint.clone().unwrap_or_default();
         let auth_loaded = core::auth_load();
         let auth_key_buf = auth_loaded
             .token
@@ -390,6 +395,9 @@ impl App {
             logs_text: String::new(),
             logs_copied_at: None,
             last_logs_poll: Instant::now() - Duration::from_secs(10),
+            log_endpoint_buf,
+            report_busy: false,
+            report_status: None,
             tab: Tab::Home,
             ctx: shared_ctx,
             conn_anim: 0.0,
@@ -406,6 +414,7 @@ impl App {
             app.locs_status = format!("{} servers (cache)", app.locs.len());
         }
         app.start_dbus_watcher();
+        core::flush_pending_report_async();
         if core::auth_headers().is_ok() {
             app.refresh_profile();
             app.refresh_locs();
@@ -692,6 +701,18 @@ impl App {
         });
     }
 
+    fn send_report_now(&mut self) {
+        if self.report_busy {
+            return;
+        }
+        self.report_busy = true;
+        self.report_status = Some((true, "Отправка логов...".into()));
+        self.spawn(|tx, _| {
+            let r = core::send_diagnostic_report("manual", None);
+            let _ = tx.send(GuiEvent::ReportResult(r));
+        });
+    }
+
     #[cfg(windows)]
     fn check_updates(&mut self, silent_if_current: bool) {
         if self.update_busy {
@@ -947,6 +968,13 @@ impl App {
                 GuiEvent::GatePings(map) => {
                     self.pings_busy = false;
                     self.gate_pings = map;
+                }
+                GuiEvent::ReportResult(res) => {
+                    self.report_busy = false;
+                    self.report_status = Some(match res {
+                        Ok(msg) => (true, msg),
+                        Err(e) => (false, e),
+                    });
                 }
                 #[cfg(windows)]
                 GuiEvent::UpdateStatus { busy, msg } => {
@@ -2069,6 +2097,14 @@ impl App {
                         if ui.button("Обновить").clicked() {
                             self.refresh_logs();
                         }
+                        let send_lbl = if self.report_busy {
+                            "Отправка..."
+                        } else {
+                            "Отправить логи"
+                        };
+                        if ui.add_enabled(!self.report_busy, egui::Button::new(send_lbl)).clicked() {
+                            self.send_report_now();
+                        }
                         let copied_recent = self
                             .logs_copied_at
                             .map(|t| t.elapsed() < Duration::from_secs(2))
@@ -2088,11 +2124,20 @@ impl App {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(format!("папка: {}", core::logs_dir().display()))
-                        .size(10.5)
-                        .color(MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("папка: {}", core::logs_dir().display()))
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                    if let Some((ok, msg)) = &self.report_status {
+                        ui.label(
+                            egui::RichText::new(format!("· {msg}"))
+                                .size(10.5)
+                                .color(if *ok { CONNECTED } else { DANGER }),
+                        );
+                    }
+                });
                 ui.add_space(8.0);
                 egui::Frame::default()
                     .fill(CARD)
@@ -2124,6 +2169,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("Настройки").strong().size(16.0));
                 ui.add_space(10.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Frame::default()
                     .fill(CARD)
                     .rounding(14.0)
@@ -2211,17 +2257,68 @@ impl App {
                             });
                             ui.add_space(10.0);
                         }
+                        ui.label(egui::RichText::new("Диагностика и авто-логи").strong().size(13.0));
+                        ui.add_space(4.0);
+                        let mut auto_send = self.settings.use_auto_send_logs();
+                        if ui
+                            .checkbox(&mut auto_send, "Автоотправка логов при сбоях (ключ маскируется)")
+                            .changed()
+                        {
+                            self.settings.auto_send_logs = Some(auto_send);
+                            let _ = Settings::save_key("auto_send_logs", Value::Bool(auto_send));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("URL сборщика:").size(12.0).color(MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.log_endpoint_buf)
+                                    .desired_width(270.0)
+                                    .hint_text("https://faygo-logs.<name>.workers.dev"),
+                            );
+                            if ui.button("Сохранить URL").clicked() {
+                                let trimmed = self.log_endpoint_buf.trim().to_string();
+                                let val = if trimmed.is_empty() {
+                                    self.settings.log_endpoint = None;
+                                    Value::Null
+                                } else {
+                                    self.settings.log_endpoint = Some(trimmed.clone());
+                                    Value::String(trimmed)
+                                };
+                                match Settings::save_key("log_endpoint", val) {
+                                    Ok(()) => {
+                                        self.report_status = Some((true, "URL сохранён".into()));
+                                    }
+                                    Err(e) => {
+                                        self.report_status = Some((false, e));
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let send_lbl = if self.report_busy { "Отправка..." } else { "Отправить сейчас" };
+                            if ui.add_enabled(!self.report_busy, egui::Button::new(send_lbl)).clicked() {
+                                self.send_report_now();
+                            }
+                            if let Some((ok, msg)) = &self.report_status {
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .size(11.0)
+                                        .color(if *ok { CONNECTED } else { DANGER }),
+                                );
+                            }
+                        });
+                        ui.add_space(10.0);
                         ui.label(egui::RichText::new("About").strong().size(13.0));
                         ui.label(
                             egui::RichText::new(concat!(
                                 "faygo ",
                                 env!("CARGO_PKG_VERSION"),
-                                " — open-source Linux client for Faygo Connect.\nSingle D-Bus daemon + sing-box TUN."
+                                " — open-source Linux & Windows client for Faygo Connect.\nSingle daemon + sing-box."
                             ))
                             .size(11.0)
                             .color(MUTED),
                         );
                     });
+                });
             });
     }
 }

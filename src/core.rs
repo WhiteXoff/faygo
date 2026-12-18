@@ -581,6 +581,8 @@ pub(crate) struct Settings {
     pub(crate) routing: Option<String>,
     pub(crate) last_gate: Option<i64>,
     pub(crate) win_tun: Option<bool>,
+    pub(crate) log_endpoint: Option<String>,
+    pub(crate) auto_send_logs: Option<bool>,
 }
 
 impl Settings {
@@ -624,6 +626,24 @@ impl Settings {
         {
             self.win_tun.unwrap_or_else(win_is_elevated)
         }
+    }
+
+    pub(crate) fn resolved_log_endpoint(&self) -> Option<String> {
+        self.log_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(String::from)
+            .or_else(|| {
+                option_env!("FAYGO_LOG_ENDPOINT")
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    .map(String::from)
+            })
+    }
+
+    pub(crate) fn use_auto_send_logs(&self) -> bool {
+        self.auto_send_logs.unwrap_or(cfg!(windows))
     }
 }
 
@@ -1625,6 +1645,7 @@ mod tests {
             routing: Some("bypass".into()),
             last_gate: Some(2),
             win_tun: None,
+            ..Settings::default()
         };
         let cfg = merge_config(&backend, true, &settings, 2080, 19090).unwrap();
         assert_eq!(cfg["dns"]["final"], "proxy");
@@ -2123,4 +2144,260 @@ pub(crate) fn ks_plan(gate_id: i64, fresh_vpn: &[IpAddr], s: &Settings) -> KsPla
         p.dns.extend(system_dns_servers());
     }
     p
+}
+
+// ---------------- diagnostic log reporting ----------------
+
+const REPORT_COOLDOWN_SECS: u64 = 120;
+const REPORT_MAX_BYTES: usize = 5800;
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct PendingReport {
+    reason: String,
+    report: String,
+    created_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ReportMeta {
+    last_sent_at: u64,
+    last_queued_at: u64,
+}
+
+fn pending_report_file() -> PathBuf {
+    state_dir().join("pending_report.json")
+}
+
+fn report_meta_file() -> PathBuf {
+    state_dir().join("report_meta.json")
+}
+
+fn load_report_meta() -> ReportMeta {
+    fs::read_to_string(report_meta_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_report_meta(meta: &ReportMeta) {
+    if let Ok(b) = serde_json::to_vec(meta) {
+        let _ = write_atomic(&report_meta_file(), &b);
+    }
+}
+
+pub(crate) fn mask_token(tok: &str) -> String {
+    let t = tok.trim();
+    if t.is_empty() {
+        "(none)".to_string()
+    } else if t.len() > 11 {
+        format!("{}..{} (len={})", &t[..4], &t[t.len() - 4..], t.len())
+    } else {
+        format!("*** (len={})", t.len())
+    }
+}
+
+pub(crate) fn redact_secrets(text: &str, token: Option<&str>) -> String {
+    let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return text.to_string();
+    };
+    text.replace(tok, &mask_token(tok))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(24);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...(truncated {}b)", &s[..end], s.len())
+}
+
+pub(crate) fn build_diagnostic_report(reason: &str) -> String {
+    let a = auth_load();
+    let raw_tok = a.token.clone().or_else(|| std::env::var("FAYGO_TOKEN").ok());
+    let masked_tok = raw_tok.as_deref().map(mask_token).unwrap_or_else(|| "(none)".into());
+    let hw = a.hwid.unwrap_or_else(default_hwid);
+    let st = Settings::load();
+    let os_name = std::env::consts::OS;
+    #[cfg(windows)]
+    let elev = win_is_elevated();
+    #[cfg(unix)]
+    let elev = libc_is_root_hint();
+
+    let mut out = Vec::new();
+    out.push("--- client state ---".to_string());
+    out.push(format!(
+        "v{} | os={} | elevated={} | tun={} | routing={} | reason={} | key={} | X-HWID={}",
+        env!("CARGO_PKG_VERSION"),
+        os_name,
+        elev,
+        st.use_tun(),
+        st.routing_mode(),
+        reason,
+        masked_tok,
+        hw
+    ));
+
+    let fg_log = read_tail(&logs_dir().join("faygo.log"), 35);
+    if !fg_log.is_empty() {
+        out.push("--- faygo log ---".into());
+        for line in fg_log {
+            out.push(redact_secrets(&line, raw_tok.as_deref()));
+        }
+    }
+    let sb_err = read_tail(&logs_dir().join("sing-box.stderr"), 20);
+    if !sb_err.is_empty() {
+        out.push("--- sing-box stderr ---".into());
+        out.extend(sb_err);
+    }
+    let sb_log = read_tail(&logs_dir().join("sing-box.log"), 35);
+    if !sb_log.is_empty() {
+        out.push("--- sing-box log ---".into());
+        out.extend(sb_log);
+    }
+    truncate_utf8(&out.join("\n"), REPORT_MAX_BYTES)
+}
+
+#[cfg(unix)]
+fn libc_is_root_hint() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|uid| uid == "0")
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn queue_diagnostic_report(reason: &str) {
+    let st = Settings::load();
+    if !st.use_auto_send_logs() || st.resolved_log_endpoint().is_none() {
+        return;
+    }
+    let now = unix_now();
+    let mut meta = load_report_meta();
+    if now.saturating_sub(meta.last_queued_at) < REPORT_COOLDOWN_SECS
+        || now.saturating_sub(meta.last_sent_at) < REPORT_COOLDOWN_SECS
+    {
+        return;
+    }
+    meta.last_queued_at = now;
+    save_report_meta(&meta);
+    let pending = PendingReport {
+        reason: reason.to_string(),
+        report: build_diagnostic_report(reason),
+        created_at: now,
+    };
+    if let Ok(b) = serde_json::to_vec_pretty(&pending) {
+        let _ = write_atomic(&pending_report_file(), &b);
+    }
+}
+
+pub(crate) fn send_diagnostic_report(
+    reason: &str,
+    report_override: Option<&str>,
+) -> Result<String, String> {
+    let st = Settings::load();
+    let endpoint = st.resolved_log_endpoint().ok_or_else(|| {
+        "URL отправки логов не задан (укажите endpoint в Настройках)".to_string()
+    })?;
+    let a = auth_load();
+    let hw = a.hwid.unwrap_or_else(default_hwid);
+    let report = report_override
+        .map(String::from)
+        .unwrap_or_else(|| build_diagnostic_report(reason));
+    let payload = json!({
+        "app": "faygo",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "hwid": hw,
+        "reason": reason,
+        "ts": unix_now(),
+        "report": report,
+    });
+    let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let mut req = http_agent()
+        .post(&endpoint)
+        .set("User-Agent", UA)
+        .set("Content-Type", "application/json");
+    if let Some(tok) = option_env!("FAYGO_LOG_TOKEN").filter(|s| !s.is_empty()) {
+        req = req.set("X-Report-Token", tok);
+    }
+    match req.send_string(&body) {
+        Ok(resp) => {
+            let status = resp.status();
+            let _ = fs::remove_file(pending_report_file());
+            let mut meta = load_report_meta();
+            meta.last_sent_at = unix_now();
+            save_report_meta(&meta);
+            log_line(&format!("diag upload ok HTTP {status} ({reason})"));
+            Ok(format!("Логи отправлены (HTTP {status})"))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let msg = resp.into_string().unwrap_or_default();
+            let err = format!("HTTP {code}: {}", trunc_log(&msg, 120));
+            log_line(&format!("diag upload failed: {err}"));
+            Err(err)
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let err = format!("network: {t}");
+            log_line(&format!("diag upload failed: {err}"));
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn flush_pending_report_async() {
+    let path = pending_report_file();
+    if !path.is_file() {
+        return;
+    }
+    let st = Settings::load();
+    if !st.use_auto_send_logs() || st.resolved_log_endpoint().is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(pending) = serde_json::from_str::<PendingReport>(&raw) else {
+            let _ = fs::remove_file(&path);
+            return;
+        };
+        let now = unix_now();
+        let meta = load_report_meta();
+        if now.saturating_sub(meta.last_sent_at) < REPORT_COOLDOWN_SECS {
+            return;
+        }
+        if now.saturating_sub(pending.created_at) > 24 * 3600 {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let _ = send_diagnostic_report(&pending.reason, Some(&pending.report));
+    });
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_secret_tokens_and_bounds_report_utf8() {
+        let tok = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let sample = format!("HTTP GET url key={tok} X-Access-Key={tok}");
+        let red = redact_secrets(&sample, Some(tok));
+        assert!(!red.contains(tok));
+        assert!(red.contains("aaaa..eeee (len=36)"));
+
+        let big = "тест-".repeat(2000);
+        let bounded = truncate_utf8(&big, 5800);
+        assert!(bounded.len() <= 5840);
+        assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+    }
 }
