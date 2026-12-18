@@ -133,6 +133,19 @@ pub(crate) fn win_set_system_proxy(port: Option<u16>) {
 #[cfg(windows)]
 pub(crate) const GITHUB_RELEASES_LATEST: &str =
     "https://api.github.com/repos/WhiteXoff/faygo/releases/latest";
+#[cfg(windows)]
+pub(crate) const GDRIVE_UPDATE_URL: &str =
+    "https://drive.usercontent.google.com/download?id=1UxiL-gYoF8iNNe7iEqRFyJpRt4Gm1sF6&export=download&confirm=t";
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct UpdateCandidate {
+    pub(crate) size: u64,
+    pub(crate) stamp_tag: String,
+    pub(crate) primary_url: String,
+    pub(crate) fallback_url: Option<String>,
+    pub(crate) needs_update: bool,
+}
 
 #[cfg(windows)]
 #[derive(Serialize, Deserialize, Default)]
@@ -157,23 +170,46 @@ pub(crate) fn win_cleanup_old_exe() {
 }
 
 #[cfg(windows)]
-pub(crate) fn win_check_update_meta() -> Result<(u64, String, String, bool), String> {
+fn check_needs_update(len: u64, stamp_tag: &str, matches_cur_tag: bool) -> bool {
+    let stamp_path = update_stamp_file();
+    if let Ok(raw) = fs::read_to_string(&stamp_path) {
+        if let Ok(st) = serde_json::from_str::<UpdateStamp>(&raw) {
+            return !(st.content_length == len && st.last_modified == stamp_tag);
+        }
+    }
+    if matches_cur_tag {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(meta) = fs::metadata(&exe) {
+                if meta.len() == len {
+                    let st = UpdateStamp {
+                        content_length: len,
+                        last_modified: stamp_tag.to_string(),
+                    };
+                    if let Ok(s) = serde_json::to_string_pretty(&st) {
+                        let _ = write_atomic(&stamp_path, s.as_bytes());
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn check_github_release() -> Result<UpdateCandidate, String> {
     let resp = http_agent()
         .get(GITHUB_RELEASES_LATEST)
         .set("User-Agent", UA)
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("update check failed: {e}"))?;
+        .map_err(|e| format!("github check: {e}"))?;
     let body = resp
         .into_string()
-        .map_err(|e| format!("read release info: {e}"))?;
+        .map_err(|e| format!("read github release: {e}"))?;
     let v: Value =
         serde_json::from_str(&body).map_err(|e| format!("parse release JSON: {e}"))?;
-    let tag = v
-        .get("tag_name")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
+    let tag = v.get("tag_name").and_then(|s| s.as_str()).unwrap_or("");
     let asset = v
         .get("assets")
         .and_then(|a| a.as_array())
@@ -181,7 +217,7 @@ pub(crate) fn win_check_update_meta() -> Result<(u64, String, String, bool), Str
             arr.iter()
                 .find(|x| x.get("name").and_then(|n| n.as_str()) == Some("faygo.exe"))
         })
-        .ok_or_else(|| "в релизе нет файла faygo.exe".to_string())?;
+        .ok_or_else(|| "в релизе GitHub нет faygo.exe".to_string())?;
     let len = asset
         .get("size")
         .and_then(|n| n.as_u64())
@@ -191,57 +227,67 @@ pub(crate) fn win_check_update_meta() -> Result<(u64, String, String, bool), Str
         .get("updated_at")
         .and_then(|s| s.as_str())
         .unwrap_or("");
-    let stamp_tag = format!("{tag}@{updated_at}");
+    let stamp_tag = format!("gh:{tag}@{updated_at}");
     let url = asset
         .get("browser_download_url")
         .and_then(|s| s.as_str())
         .filter(|s| s.starts_with("https://"))
         .ok_or_else(|| "отсутствует browser_download_url".to_string())?
         .to_string();
-
-    let stamp_path = update_stamp_file();
-    if let Ok(raw) = fs::read_to_string(&stamp_path) {
-        if let Ok(st) = serde_json::from_str::<UpdateStamp>(&raw) {
-            let same = st.content_length == len && st.last_modified == stamp_tag;
-            return Ok((len, stamp_tag, url, !same));
-        }
-    }
-
     let cur_tag = concat!("v", env!("CARGO_PKG_VERSION"));
-    if tag == cur_tag {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Ok(meta) = fs::metadata(&exe) {
-                if meta.len() == len {
-                    let st = UpdateStamp {
-                        content_length: len,
-                        last_modified: stamp_tag.clone(),
-                    };
-                    if let Ok(s) = serde_json::to_string_pretty(&st) {
-                        let _ = write_atomic(&stamp_path, s.as_bytes());
-                    }
-                    return Ok((len, stamp_tag, url, false));
-                }
-            }
-        }
-    }
-
-    Ok((len, stamp_tag, url, true))
+    let needs_update = check_needs_update(len, &stamp_tag, tag == cur_tag);
+    Ok(UpdateCandidate {
+        size: len,
+        stamp_tag,
+        primary_url: url,
+        fallback_url: Some(GDRIVE_UPDATE_URL.to_string()),
+        needs_update,
+    })
 }
 
 #[cfg(windows)]
-pub(crate) fn win_download_and_apply_update<F: FnOnce()>(
-    download_url: &str,
-    expected_len: u64,
-    stamp_tag: &str,
-    stop_daemon: F,
-) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let new_exe = cur_exe.with_extension("exe.new");
-    let old_exe = cur_exe.with_extension("exe.old");
-
+fn check_gdrive_release() -> Result<UpdateCandidate, String> {
     let resp = http_agent()
-        .get(download_url)
+        .head(GDRIVE_UPDATE_URL)
+        .set("User-Agent", UA)
+        .call()
+        .map_err(|e| format!("gdrive check: {e}"))?;
+    let ct = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+    if ct.contains("text/html") {
+        return Err("Google Drive вернул HTML вместо файла".into());
+    }
+    let len = resp
+        .header("content-length")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 1_000_000)
+        .ok_or_else(|| "некорректный content-length Google Drive".to_string())?;
+    let lm = resp.header("last-modified").unwrap_or("").trim();
+    let stamp_tag = format!("gd:{lm}");
+    let needs_update = check_needs_update(len, &stamp_tag, true);
+    Ok(UpdateCandidate {
+        size: len,
+        stamp_tag,
+        primary_url: GDRIVE_UPDATE_URL.to_string(),
+        fallback_url: None,
+        needs_update,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn win_check_update_meta() -> Result<UpdateCandidate, String> {
+    match check_github_release() {
+        Ok(c) => Ok(c),
+        Err(gh_err) => {
+            log_line(&format!("github update check failed ({gh_err}), trying Google Drive"));
+            check_gdrive_release().map_err(|gd_err| format!("{gh_err}; fallback: {gd_err}"))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn fetch_exe_bytes(url: &str, expected_len: Option<u64>) -> Result<Vec<u8>, String> {
+    let resp = http_agent()
+        .get(url)
         .set("User-Agent", UA)
         .call()
         .map_err(|e| format!("download update: {e}"))?;
@@ -249,23 +295,44 @@ pub(crate) fn win_download_and_apply_update<F: FnOnce()>(
     if ct.contains("text/html") {
         return Err("сервер вернул HTML вместо exe".into());
     }
-
-    let mut data = Vec::with_capacity(expected_len as usize);
+    let cap = expected_len.unwrap_or(25 * 1024 * 1024) as usize;
+    let mut data = Vec::with_capacity(cap);
     resp.into_reader()
         .take(150 * 1024 * 1024)
         .read_to_end(&mut data)
         .map_err(|e| format!("read update: {e}"))?;
-
     if data.len() < 1_000_000 || &data[..2] != b"MZ" {
         return Err("скачанный файл не является корректным PE/exe".into());
     }
-    if expected_len > 0 && data.len() as u64 != expected_len {
-        return Err(format!(
-            "неполное скачивание: {} из {} байт",
-            data.len(),
-            expected_len
-        ));
+    if let Some(exp) = expected_len {
+        if exp > 0 && data.len() as u64 != exp {
+            return Err(format!("неполное скачивание: {} из {} байт", data.len(), exp));
+        }
     }
+    Ok(data)
+}
+
+#[cfg(windows)]
+pub(crate) fn win_download_and_apply_update<F: FnOnce()>(
+    cand: &UpdateCandidate,
+    stop_daemon: F,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let new_exe = cur_exe.with_extension("exe.new");
+    let old_exe = cur_exe.with_extension("exe.old");
+
+    let data = match fetch_exe_bytes(&cand.primary_url, Some(cand.size)) {
+        Ok(d) => d,
+        Err(e) => {
+            if let Some(fb) = &cand.fallback_url {
+                log_line(&format!("primary update download failed ({e}), trying Google Drive"));
+                fetch_exe_bytes(fb, None).map_err(|e2| format!("{e}; fallback: {e2}"))?
+            } else {
+                return Err(e);
+            }
+        }
+    };
 
     write_atomic(&new_exe, &data)?;
     stop_daemon();
@@ -273,7 +340,7 @@ pub(crate) fn win_download_and_apply_update<F: FnOnce()>(
 
     let stamp = UpdateStamp {
         content_length: data.len() as u64,
-        last_modified: stamp_tag.to_string(),
+        last_modified: cand.stamp_tag.clone(),
     };
     if let Ok(body) = serde_json::to_string_pretty(&stamp) {
         let _ = write_atomic(&update_stamp_file(), body.as_bytes());

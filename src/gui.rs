@@ -400,8 +400,10 @@ impl App {
             app.locs_status = format!("{} servers (cache)", app.locs.len());
         }
         app.start_dbus_watcher();
-        app.refresh_profile();
-        app.refresh_locs();
+        if core::auth_headers().is_ok() {
+            app.refresh_profile();
+            app.refresh_locs();
+        }
         #[cfg(windows)]
         {
             let (tok, hw) = core::auth_headers().unwrap_or_else(|e| (e, core::default_hwid()));
@@ -695,23 +697,20 @@ impl App {
         }
         self.spawn(move |tx, ctx| {
             match core::win_check_update_meta() {
-                Ok((len, stamp_tag, url, true)) => {
+                Ok(cand) if cand.needs_update => {
                     let _ = tx.send(GuiEvent::UpdateStatus {
                         busy: true,
                         msg: Some(format!(
                             "Скачивание обновления ({:.1} МБ)...",
-                            len as f64 / (1024.0 * 1024.0)
+                            cand.size as f64 / (1024.0 * 1024.0)
                         )),
                     });
                     if let Some(c) = &ctx {
                         c.request_repaint();
                     }
-                    if let Err(e) = core::win_download_and_apply_update(
-                        &url,
-                        len,
-                        &stamp_tag,
-                        daemon::client_quit_daemon,
-                    ) {
+                    if let Err(e) =
+                        core::win_download_and_apply_update(&cand, daemon::client_quit_daemon)
+                    {
                         core::log_line(&format!("auto-update failed: {e}"));
                         let _ = tx.send(GuiEvent::UpdateStatus {
                             busy: false,
@@ -719,7 +718,7 @@ impl App {
                         });
                     }
                 }
-                Ok((_, _, _, false)) => {
+                Ok(_) => {
                     let _ = tx.send(GuiEvent::UpdateStatus {
                         busy: false,
                         msg: if silent_if_current {
@@ -742,6 +741,39 @@ impl App {
                 }
             }
         });
+    }
+
+    fn save_auth_buffers(&mut self) -> bool {
+        match (
+            core::validate_header_token(&self.auth_key_buf),
+            core::validate_header_hwid(&self.auth_hwid_buf),
+        ) {
+            (Ok(tok), Ok(hw)) => {
+                self.auth_key_buf = tok.clone();
+                self.auth_hwid_buf = hw.clone().unwrap_or_default();
+                let a = core::Auth {
+                    token: Some(tok),
+                    hwid: hw,
+                };
+                match core::auth_save(&a) {
+                    Ok(()) => {
+                        self.auth_status = Some((true, "Сохранено в auth.json".into()));
+                        self.ui_error = None;
+                        self.refresh_profile();
+                        self.refresh_locs();
+                        true
+                    }
+                    Err(e) => {
+                        self.auth_status = Some((false, e));
+                        false
+                    }
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                self.auth_status = Some((false, e));
+                false
+            }
+        }
     }
 
     fn connect(&mut self, gate_id: i64) {
@@ -941,6 +973,21 @@ impl eframe::App for App {
                             .size(10.0)
                             .color(MUTED),
                     );
+                    #[cfg(windows)]
+                    {
+                        ui.add_space(4.0);
+                        let lbl = if self.update_busy {
+                            "Обновление..."
+                        } else {
+                            "Обновить"
+                        };
+                        if ui
+                            .add_enabled(!self.update_busy, egui::Button::new(lbl))
+                            .clicked()
+                        {
+                            self.check_updates(false);
+                        }
+                    }
                 });
             });
 
@@ -1045,6 +1092,53 @@ impl App {
                             });
                         ui.add_space(8.0);
                     }
+                }
+
+                if core::auth_headers().is_err() {
+                    egui::Frame::default()
+                        .fill(CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("Ключ не задан — введите ключ доступа:")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(TEXT),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("X (key):").size(12.0).color(MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.auth_key_buf)
+                                        .desired_width(280.0)
+                                        .hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"),
+                                );
+                                if ui.button("Сохранить ключ").clicked() {
+                                    self.save_auth_buffers();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("HWID:").size(12.0).color(MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.auth_hwid_buf)
+                                        .desired_width(280.0)
+                                        .hint_text(format!("по умолчанию: {}", core::default_hwid())),
+                                );
+                            });
+                            if let Some((ok, msg)) = &self.auth_status {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .size(11.0)
+                                        .color(if *ok { CONNECTED } else { DANGER }),
+                                );
+                            }
+                        });
+                    ui.add_space(10.0);
                 }
 
                 let (is_on, is_busy, is_degraded, since_opt, srv_name, srv_sub, status_line, status_col, detail_line, err_line) =
@@ -2017,32 +2111,7 @@ impl App {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Сохранить Auth").clicked() {
-                                match (
-                                    core::validate_header_token(&self.auth_key_buf),
-                                    core::validate_header_hwid(&self.auth_hwid_buf),
-                                ) {
-                                    (Ok(tok), Ok(hw)) => {
-                                        self.auth_key_buf = tok.clone();
-                                        self.auth_hwid_buf = hw.clone().unwrap_or_default();
-                                        let a = core::Auth {
-                                            token: Some(tok),
-                                            hwid: hw,
-                                        };
-                                        match core::auth_save(&a) {
-                                            Ok(()) => {
-                                                self.auth_status = Some((true, "Сохранено в auth.json".into()));
-                                                self.refresh_profile();
-                                                self.refresh_locs();
-                                            }
-                                            Err(e) => {
-                                                self.auth_status = Some((false, e));
-                                            }
-                                        }
-                                    }
-                                    (Err(e), _) | (_, Err(e)) => {
-                                        self.auth_status = Some((false, e));
-                                    }
-                                }
+                                self.save_auth_buffers();
                             }
                             if ui.button("Сбросить HWID").clicked() {
                                 self.auth_hwid_buf.clear();
@@ -2084,7 +2153,7 @@ impl App {
                         ui.add_space(10.0);
                         #[cfg(windows)]
                         {
-                            ui.label(egui::RichText::new("Обновления (GitHub Releases)").strong().size(13.0));
+                            ui.label(egui::RichText::new("Обновления (GitHub + Google Drive fallback)").strong().size(13.0));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 let lbl = if self.update_busy {
