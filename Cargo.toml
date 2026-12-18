@@ -1,0 +1,26 @@
+[package]
+name = "faygo"
+version = "0.2.1"
+edition = "2021"
+
+# Single binary: `faygo` with no args opens the GUI, `faygo <verb>` runs the CLI.
+# `faygo tray` is the helper subprocess that owns the SNI (must outlive the
+# window on Wayland — hiding a viewport is broken, see gui.rs update() note).
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(unix)'.dependencies]
+zbus = { version = "4", features = ["blocking"] }
+
+[target.'cfg(windows)'.dependencies]
+flate2 = "1"
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+flate2 = "1"

@@ -1,0 +1,2016 @@
+//! core — typed state, atomic storage, API client, sing-box config & engine lifecycle.
+//! Pure library module: returns Result<T, String> and performs no stdout/stderr printing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub(crate) const API_BASE: &str = "https://faygoconnect.com/api/v1";
+pub(crate) const DEFAULT_MIXED_PORT: u16 = 2080;
+#[cfg(unix)]
+pub(crate) const UA: &str = concat!("faygo-linux/", env!("CARGO_PKG_VERSION"));
+#[cfg(windows)]
+pub(crate) const UA: &str = concat!("faygo-windows/", env!("CARGO_PKG_VERSION"));
+#[cfg(windows)]
+pub(crate) fn custom_windows_token() -> Option<&'static str> {
+    option_env!("FAYGO_DEFAULT_TOKEN").filter(|s| !s.is_empty())
+}
+const RULE_SET_TTL_SECS: u64 = 7 * 24 * 3600;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+const EMBEDDED_SING_BOX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sing-box.exe.gz"));
+
+#[cfg(windows)]
+fn ensure_embedded_core() -> Result<PathBuf, String> {
+    let bin_dir = data_dir().join("bin");
+    let dst = bin_dir.join("sing-box.exe");
+    let stamp = bin_dir.join("sing-box.stamp");
+    let expected = format!("{}", EMBEDDED_SING_BOX_GZ.len());
+    let up_to_date = dst.is_file()
+        && fs::read_to_string(&stamp)
+            .map(|s| s.trim() == expected)
+            .unwrap_or(false);
+    if !up_to_date {
+        let mut decoder = flate2::read::GzDecoder::new(EMBEDDED_SING_BOX_GZ);
+        let mut raw = Vec::new();
+        decoder
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("decompress sing-box.exe: {e}"))?;
+        if let Err(e) = write_atomic(&dst, &raw) {
+            if dst.is_file() {
+                log_line(&format!("reuse locked sing-box.exe ({e})"));
+                return Ok(dst);
+            }
+            return Err(e);
+        }
+        let _ = write_atomic(&stamp, expected.as_bytes());
+    }
+    Ok(dst)
+}
+
+#[cfg(windows)]
+pub(crate) fn win_is_elevated() -> bool {
+    use std::os::windows::process::CommandExt;
+    let Ok(out) = Command::new("whoami")
+        .args(["/groups"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.contains("S-1-16-12288") || s.contains("S-1-16-16384")
+}
+
+#[cfg(windows)]
+pub(crate) fn win_relaunch_elevated() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let escaped = exe.display().to_string().replace('\'', "''");
+    let ps_cmd = format!("Start-Process -FilePath '{escaped}' -ArgumentList 'gui' -Verb RunAs");
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("elevate: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("запрос прав администратора отклонён".into())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn win_set_system_proxy(port: Option<u16>) {
+    use std::os::windows::process::CommandExt;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    match port {
+        Some(p) => {
+            let server = format!("127.0.0.1:{p}");
+            let _ = Command::new("reg")
+                .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("reg")
+                .args(["add", key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &server, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("reg")
+                .args([
+                    "add",
+                    key,
+                    "/v",
+                    "ProxyOverride",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    "localhost;127.*;10.*;172.16.*;192.168.*;<local>",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        None => {
+            let _ = Command::new("reg")
+                .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) const GITHUB_RELEASES_LATEST: &str =
+    "https://api.github.com/repos/WhiteXoff/faygo/releases/latest";
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize, Default)]
+struct UpdateStamp {
+    content_length: u64,
+    last_modified: String,
+}
+
+#[cfg(windows)]
+fn update_stamp_file() -> PathBuf {
+    state_dir().join("update.json")
+}
+
+#[cfg(windows)]
+pub(crate) fn win_cleanup_old_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        let _ = fs::remove_file(old);
+        let new_tmp = exe.with_extension("exe.new");
+        let _ = fs::remove_file(new_tmp);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn win_check_update_meta() -> Result<(u64, String, String, bool), String> {
+    let resp = http_agent()
+        .get(GITHUB_RELEASES_LATEST)
+        .set("User-Agent", UA)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("update check failed: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("read release info: {e}"))?;
+    let v: Value =
+        serde_json::from_str(&body).map_err(|e| format!("parse release JSON: {e}"))?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let asset = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|x| x.get("name").and_then(|n| n.as_str()) == Some("faygo.exe"))
+        })
+        .ok_or_else(|| "в релизе нет файла faygo.exe".to_string())?;
+    let len = asset
+        .get("size")
+        .and_then(|n| n.as_u64())
+        .filter(|&n| n > 1_000_000)
+        .ok_or_else(|| "некорректный размер faygo.exe в релизе".to_string())?;
+    let updated_at = asset
+        .get("updated_at")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let stamp_tag = format!("{tag}@{updated_at}");
+    let url = asset
+        .get("browser_download_url")
+        .and_then(|s| s.as_str())
+        .filter(|s| s.starts_with("https://"))
+        .ok_or_else(|| "отсутствует browser_download_url".to_string())?
+        .to_string();
+
+    let stamp_path = update_stamp_file();
+    if let Ok(raw) = fs::read_to_string(&stamp_path) {
+        if let Ok(st) = serde_json::from_str::<UpdateStamp>(&raw) {
+            let same = st.content_length == len && st.last_modified == stamp_tag;
+            return Ok((len, stamp_tag, url, !same));
+        }
+    }
+
+    let cur_tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    if tag == cur_tag {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(meta) = fs::metadata(&exe) {
+                if meta.len() == len {
+                    let st = UpdateStamp {
+                        content_length: len,
+                        last_modified: stamp_tag.clone(),
+                    };
+                    if let Ok(s) = serde_json::to_string_pretty(&st) {
+                        let _ = write_atomic(&stamp_path, s.as_bytes());
+                    }
+                    return Ok((len, stamp_tag, url, false));
+                }
+            }
+        }
+    }
+
+    Ok((len, stamp_tag, url, true))
+}
+
+#[cfg(windows)]
+pub(crate) fn win_download_and_apply_update<F: FnOnce()>(
+    download_url: &str,
+    expected_len: u64,
+    stamp_tag: &str,
+    stop_daemon: F,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let new_exe = cur_exe.with_extension("exe.new");
+    let old_exe = cur_exe.with_extension("exe.old");
+
+    let resp = http_agent()
+        .get(download_url)
+        .set("User-Agent", UA)
+        .call()
+        .map_err(|e| format!("download update: {e}"))?;
+    let ct = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+    if ct.contains("text/html") {
+        return Err("сервер вернул HTML вместо exe".into());
+    }
+
+    let mut data = Vec::with_capacity(expected_len as usize);
+    resp.into_reader()
+        .take(150 * 1024 * 1024)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read update: {e}"))?;
+
+    if data.len() < 1_000_000 || &data[..2] != b"MZ" {
+        return Err("скачанный файл не является корректным PE/exe".into());
+    }
+    if expected_len > 0 && data.len() as u64 != expected_len {
+        return Err(format!(
+            "неполное скачивание: {} из {} байт",
+            data.len(),
+            expected_len
+        ));
+    }
+
+    write_atomic(&new_exe, &data)?;
+    stop_daemon();
+    std::thread::sleep(Duration::from_millis(350));
+
+    let stamp = UpdateStamp {
+        content_length: data.len() as u64,
+        last_modified: stamp_tag.to_string(),
+    };
+    if let Ok(body) = serde_json::to_string_pretty(&stamp) {
+        let _ = write_atomic(&update_stamp_file(), body.as_bytes());
+    }
+
+    let _ = fs::remove_file(&old_exe);
+    if fs::rename(&cur_exe, &old_exe).is_ok() && fs::rename(&new_exe, &cur_exe).is_ok() {
+        let _ = Command::new(&cur_exe).arg("gui").spawn();
+        std::process::exit(0);
+    }
+
+    let _ = fs::rename(&old_exe, &cur_exe);
+    let src_s = new_exe.display().to_string();
+    let dst_s = cur_exe.display().to_string();
+    let script = format!(
+        "timeout /t 1 /nobreak >nul & move /y \"{src_s}\" \"{dst_s}\" >nul & start \"\" \"{dst_s}\" gui"
+    );
+    Command::new("cmd")
+        .args(["/C", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("spawn updater cmd: {e}"))?;
+    std::process::exit(0);
+}
+
+// ---------------- XDG / Windows directories & atomic file I/O ----------------
+
+pub(crate) fn home() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/home"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Default"))
+    }
+}
+
+#[cfg(unix)]
+fn xdg_dir(env_key: &str, fallback_rel: &str) -> PathBuf {
+    let base = std::env::var(env_key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join(fallback_rel));
+    base.join("faygo")
+}
+
+#[cfg(windows)]
+fn win_appdata_dir(env_key: &str, fallback_rel: &str, sub: Option<&str>) -> PathBuf {
+    let base = std::env::var(env_key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join(fallback_rel));
+    let root = base.join("faygo");
+    match sub {
+        Some(s) => root.join(s),
+        None => root,
+    }
+}
+
+pub(crate) fn config_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_CONFIG_HOME", ".config")
+    }
+    #[cfg(windows)]
+    {
+        win_appdata_dir("APPDATA", "AppData\\Roaming", None)
+    }
+}
+
+pub(crate) fn state_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_STATE_HOME", ".local/state")
+    }
+    #[cfg(windows)]
+    {
+        win_appdata_dir("LOCALAPPDATA", "AppData\\Local", Some("state"))
+    }
+}
+
+pub(crate) fn cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_CACHE_HOME", ".cache")
+    }
+    #[cfg(windows)]
+    {
+        win_appdata_dir("LOCALAPPDATA", "AppData\\Local", Some("cache"))
+    }
+}
+
+pub(crate) fn data_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_DATA_HOME", ".local/share")
+    }
+    #[cfg(windows)]
+    {
+        win_appdata_dir("LOCALAPPDATA", "AppData\\Local", Some("data"))
+    }
+}
+
+pub(crate) fn auth_file() -> PathBuf {
+    config_dir().join("auth.json")
+}
+
+pub(crate) fn settings_file() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub(crate) fn desired_file() -> PathBuf {
+    state_dir().join("desired.json")
+}
+
+pub(crate) fn state_file() -> PathBuf {
+    state_dir().join("state.json")
+}
+
+pub(crate) fn locations_cache_file() -> PathBuf {
+    state_dir().join("faygo_locations.json")
+}
+
+pub(crate) fn logs_dir() -> PathBuf {
+    state_dir().join("logs")
+}
+
+pub(crate) fn profiles_dir() -> PathBuf {
+    config_dir().join("profiles")
+}
+
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_atomic_mode(path, data, None)
+}
+
+pub(crate) fn write_atomic_mode(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| "missing parent dir".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tmp");
+    let tmp = parent.join(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        if let Some(m) = mode {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(fs::Permissions::from_mode(m));
+            }
+        }
+        f.write_all(data)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("write {}: {e}", tmp.display())
+            })?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
+}
+
+pub(crate) fn log_line(msg: &str) {
+    let ts = unix_now();
+    let p = logs_dir().join("faygo.log");
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .and_then(|mut f| writeln!(f, "{ts} {msg}"));
+}
+
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------- settings & auth ----------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Settings {
+    pub(crate) dns: Option<String>,
+    pub(crate) kill_switch: bool,
+    pub(crate) ks_block_lan: bool,
+    pub(crate) ks_strict_dns: bool,
+    pub(crate) always_on: bool,
+    pub(crate) routing: Option<String>,
+    pub(crate) last_gate: Option<i64>,
+    pub(crate) win_tun: Option<bool>,
+}
+
+impl Settings {
+    pub(crate) fn load() -> Self {
+        fs::read_to_string(settings_file())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save_key(key: &str, value: Value) -> Result<(), String> {
+        let path = settings_file();
+        let mut v: Value = match fs::read_to_string(&path) {
+            Ok(s) if !s.trim().is_empty() => {
+                serde_json::from_str(&s).map_err(|e| format!("corrupt {}: {e}", path.display()))?
+            }
+            _ => json!({}),
+        };
+        let Some(obj) = v.as_object_mut() else {
+            return Err("settings.json root is not an object".into());
+        };
+        obj.insert(key.to_string(), value);
+        let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        write_atomic(&path, body.as_bytes())
+    }
+
+    pub(crate) fn routing_mode(&self) -> &str {
+        match self.routing.as_deref() {
+            Some("strict") => "strict",
+            Some("direct") => "direct",
+            _ => "bypass",
+        }
+    }
+
+    pub(crate) fn use_tun(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            self.win_tun.unwrap_or_else(win_is_elevated)
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub(crate) struct Auth {
+    pub(crate) token: Option<String>,
+    pub(crate) hwid: Option<String>,
+}
+
+pub(crate) fn auth_load() -> Auth {
+    #[allow(unused_mut)]
+    let mut a: Auth = fs::read_to_string(auth_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    if let Some(def_tok) = custom_windows_token() {
+        let dup = format!("{def_tok}-{def_tok}");
+        if a.token.as_deref() == Some(dup.as_str()) {
+            a.token = Some(def_tok.to_string());
+            let _ = auth_save(&a);
+        }
+    }
+    a
+}
+
+pub(crate) fn auth_save(a: &Auth) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(a).map_err(|e| e.to_string())?;
+    write_atomic_mode(&auth_file(), body.as_bytes(), Some(0o600))
+}
+
+fn is_valid_header_val(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+pub(crate) fn validate_header_token(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("ключ (X) не может быть пустым".into());
+    }
+    if !is_valid_header_val(s) {
+        return Err("ключ (X) должен содержать только видимые ASCII-символы без пробелов".into());
+    }
+    Ok(s.to_string())
+}
+
+pub(crate) fn validate_header_hwid(raw: &str) -> Result<Option<String>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_header_val(s) {
+        return Err("HWID должен содержать только видимые ASCII-символы без пробелов".into());
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub(crate) fn default_hwid() -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if line.contains("MachineGuid") {
+                    if let Some(val) = line.split_whitespace().last() {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            return trimmed.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        return std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "faygo-windows-default".into());
+    }
+    #[cfg(unix)]
+    {
+        fs::read_to_string("/etc/machine-id")
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "faygo-linux-default".into())
+    }
+}
+
+pub(crate) fn auth_headers() -> Result<(String, String), String> {
+    let a = auth_load();
+    let token = a
+        .token
+        .or_else(|| std::env::var("FAYGO_TOKEN").ok())
+        .filter(|t| !t.is_empty());
+    #[cfg(windows)]
+    let token = token.or_else(|| custom_windows_token().map(str::to_string));
+    let token = token
+        .ok_or_else(|| "not authenticated: run `faygo token <TOKEN>` or set FAYGO_TOKEN".to_string())?;
+    let hwid = a.hwid.unwrap_or_else(default_hwid);
+    Ok((token, hwid))
+}
+
+pub(crate) fn auth_summary() -> String {
+    let a = auth_load();
+    #[cfg(windows)]
+    let tok = a.token.as_deref().or_else(custom_windows_token).unwrap_or("");
+    #[cfg(unix)]
+    let tok = a.token.as_deref().unwrap_or("");
+    let masked = if tok.is_empty() {
+        "(none)".to_string()
+    } else if tok.len() > 11 {
+        format!("{}...{}", &tok[..7], &tok[tok.len() - 4..])
+    } else {
+        "***".to_string()
+    };
+    let hw = a.hwid.unwrap_or_else(default_hwid);
+    format!("access key: {masked}\nhwid:       {hw}\nset via:    faygo token <KEY>")
+}
+
+// ---------------- desired & runtime state ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub(crate) enum DesiredState {
+    Off,
+    On { gate_id: i64, tun: bool },
+}
+
+impl Default for DesiredState {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl DesiredState {
+    pub(crate) fn load() -> Self {
+        fs::read_to_string(desired_file())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self) -> Result<(), String> {
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_atomic(&desired_file(), body.as_bytes())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum ConnState {
+    Disconnected {
+        last_error: Option<String>,
+    },
+    Connecting {
+        gate_id: i64,
+        gate_name: String,
+        step: String,
+        attempt: u32,
+    },
+    Connected {
+        gate_id: i64,
+        gate_name: String,
+        since: u64,
+        entry_ip: Option<String>,
+        exit_ip: Option<String>,
+        latency_ms: Option<u32>,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        routing: String,
+        mixed_port: u16,
+    },
+    Degraded {
+        gate_id: i64,
+        gate_name: String,
+        since: u64,
+        entry_ip: Option<String>,
+        exit_ip: Option<String>,
+        reason: String,
+        failing_for_s: u32,
+        routing: String,
+    },
+    Reconnecting {
+        gate_id: i64,
+        gate_name: String,
+        attempt: u32,
+        retry_in_s: u32,
+        reason: String,
+    },
+    Disconnecting,
+}
+
+impl Default for ConnState {
+    fn default() -> Self {
+        Self::Disconnected { last_error: None }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub(crate) struct RuntimeState {
+    pub(crate) pid: Option<u32>,
+    pub(crate) proc_start_ticks: Option<u64>,
+    pub(crate) started_at: Option<u64>,
+    pub(crate) profile: Option<String>,
+    pub(crate) gate_id: Option<i64>,
+    pub(crate) gate_name: Option<String>,
+    pub(crate) entry_ip: Option<String>,
+    pub(crate) exit_ip: Option<String>,
+    pub(crate) mixed_port: Option<u16>,
+    pub(crate) clash_port: Option<u16>,
+}
+
+impl RuntimeState {
+    pub(crate) fn load() -> Self {
+        fs::read_to_string(state_file())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self) -> Result<(), String> {
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_atomic(&state_file(), body.as_bytes())
+    }
+
+    pub(crate) fn clear() {
+        let _ = fs::remove_file(state_file());
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn proc_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X") {
+        return None;
+    }
+    // Field 3 is index 0 in `rest` (after state), field 22 (starttime) is index 19.
+    fields.nth(18)?.parse::<u64>().ok()
+}
+
+#[cfg(windows)]
+pub(crate) fn proc_start_ticks(pid: u32) -> Option<u64> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let needle = format!("\"{pid}\"");
+    if s.contains(&needle) { Some(0) } else { None }
+}
+
+#[cfg(unix)]
+pub(crate) fn engine_alive(pid: u32, expected_start: Option<u64>, profile_path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(actual_start) = proc_start_ticks(pid) else {
+        return false;
+    };
+    if let Some(exp) = expected_start {
+        if actual_start != exp {
+            return false;
+        }
+    }
+    let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let needle = profile_path.as_os_str().as_bytes();
+    cmd.split(|b| *b == 0).any(|arg| arg == needle)
+}
+
+#[cfg(windows)]
+pub(crate) fn engine_alive(pid: u32, _expected_start: Option<u64>, _profile_path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Ok(out) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    s.contains("sing-box") && s.contains(&format!("\"{pid}\""))
+}
+
+// ---------------- backend API & domain models ----------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct Gateway {
+    pub(crate) name: String,
+    pub(crate) address: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct Location {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) shortname: String,
+    #[serde(default)]
+    pub(crate) is_best: bool,
+    #[serde(default)]
+    pub(crate) gateways: Vec<Gateway>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ProfileInfo {
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) data_usage: i64,
+    #[serde(default)]
+    pub(crate) data_limit: i64,
+    #[serde(default)]
+    pub(crate) expiration_at: String,
+}
+
+static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+pub(crate) fn http_agent() -> &'static ureq::Agent {
+    HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(25))
+            .build()
+    })
+}
+
+fn trunc_log(s: &str, max: usize) -> String {
+    let single = s.replace('\r', "").replace('\n', " ");
+    if single.chars().count() <= max {
+        single
+    } else {
+        let cut: String = single.chars().take(max).collect();
+        format!("{cut}...({}b)", s.len())
+    }
+}
+
+pub(crate) fn api_json(method: &str, path_with_query: &str) -> Result<Value, String> {
+    let (token, hwid) = auth_headers()?;
+    let url = format!("{API_BASE}{path_with_query}");
+    log_line(&format!(
+        "HTTP -> {method} {url} | UA={UA} | X-Access-Key={token} | X-HWID={hwid}"
+    ));
+    let resp = http_agent()
+        .request(method, &url)
+        .set("User-Agent", UA)
+        .set("X-Access-Key", &token)
+        .set("X-HWID", &hwid)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(c, r) => {
+                let body = r.into_string().unwrap_or_default();
+                log_line(&format!(
+                    "HTTP <- {c} {path_with_query} | body={}",
+                    trunc_log(&body, 1500)
+                ));
+                format!("HTTP {c} for {path_with_query}: {body}")
+            }
+            other => {
+                let msg = format!("network error ({path_with_query}): {other}");
+                log_line(&format!("HTTP <- ERR {msg}"));
+                msg
+            }
+        })?;
+    let status = resp.status();
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("read error ({path_with_query}): {e}"))?;
+    log_line(&format!(
+        "HTTP <- {status} {path_with_query} | body={}",
+        trunc_log(&body, 1500)
+    ));
+    if body.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_str(&body)
+            .map_err(|e| format!("bad JSON from {path_with_query}: {e}"))
+    }
+}
+
+pub(crate) fn fetch_locations() -> Result<Vec<Location>, String> {
+    let v = api_json("GET", "/public/connection/list")?;
+    let locs: Vec<Location> =
+        serde_json::from_value(v.clone()).map_err(|e| format!("parse locations: {e}"))?;
+    let _ = write_atomic(
+        &locations_cache_file(),
+        serde_json::to_string(&v).unwrap_or_default().as_bytes(),
+    );
+    Ok(locs)
+}
+
+pub(crate) fn load_cached_locations() -> Vec<Location> {
+    fs::read_to_string(locations_cache_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn resolve_gate_name(gate_id: i64, backend_gate_name: Option<&str>) -> String {
+    if let Some(loc) = load_cached_locations().into_iter().find(|l| l.id == gate_id) {
+        return loc.name;
+    }
+    match backend_gate_name {
+        Some(n) if !n.is_empty() && n != "gate" => n.to_string(),
+        _ => format!("Gate #{gate_id}"),
+    }
+}
+
+pub(crate) fn fetch_profile() -> Result<ProfileInfo, String> {
+    let v = api_json("GET", "/public/subscription/profile")?;
+    serde_json::from_value(v).map_err(|e| format!("parse profile: {e}"))
+}
+
+// ---------------- rule-set caching & config merge ----------------
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub(crate) fn cached_rule_sets(rule_sets: Value) -> Value {
+    let Value::Array(sets) = rule_sets else {
+        return json!([]);
+    };
+    let mut out = Vec::with_capacity(sets.len());
+    for rs in sets {
+        let tag = rs.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+        let url = rs.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        let fmt = rs.get("format").and_then(|f| f.as_str()).unwrap_or("");
+        let rtype = rs.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if rtype != "remote" || fmt != "binary" || url.is_empty() || tag.is_empty() {
+            out.push(rs);
+            continue;
+        }
+        let file = cache_dir().join(format!("{tag}-{:016x}.srs", fnv1a64(url)));
+        let fresh = fs::metadata(&file)
+            .ok()
+            .filter(|m| m.len() > 0)
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+            .map(|age| age.as_secs() < RULE_SET_TTL_SECS)
+            .unwrap_or(false);
+
+        if fresh {
+            out.push(json!({
+                "type": "local",
+                "tag": tag,
+                "format": "binary",
+                "path": file.to_string_lossy(),
+            }));
+            continue;
+        }
+
+        let downloaded = http_agent()
+            .get(url)
+            .set("User-Agent", UA)
+            .call()
+            .ok()
+            .and_then(|resp| {
+                let mut body = Vec::new();
+                resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut body).ok()?;
+                if body.len() >= 8 * 1024 * 1024 || body.is_empty() {
+                    return None;
+                }
+                write_atomic(&file, &body).ok()?;
+                Some(())
+            });
+
+        if downloaded.is_some() || file.exists() {
+            out.push(json!({
+                "type": "local",
+                "tag": tag,
+                "format": "binary",
+                "path": file.to_string_lossy(),
+            }));
+        } else {
+            out.push(rs);
+        }
+    }
+    json!(out)
+}
+
+pub(crate) fn merge_config(
+    backend_cfg: &Value,
+    tun: bool,
+    settings: &Settings,
+    mixed_port: u16,
+    clash_port: u16,
+) -> Result<Value, String> {
+    let raw_outbounds = backend_cfg
+        .get("outbounds")
+        .and_then(|o| o.as_array())
+        .ok_or_else(|| "backend config missing outbounds".to_string())?;
+
+    let mut outbounds: Vec<Value> = raw_outbounds
+        .iter()
+        .filter(|o| o.get("type").and_then(|t| t.as_str()) != Some("dns"))
+        .cloned()
+        .map(|mut o| {
+            let t = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(t, "direct" | "block" | "dns" | "") {
+                if let Some(obj) = o.as_object_mut() {
+                    obj.entry("connect_timeout").or_insert_with(|| json!("5s"));
+                    obj.entry("tcp_keep_alive").or_insert_with(|| json!("15s"));
+                    obj.entry("tcp_keep_alive_interval")
+                        .or_insert_with(|| json!("15s"));
+                }
+            }
+            o
+        })
+        .collect();
+
+    let proxy_tag = outbounds
+        .iter()
+        .find(|o| !matches!(o.get("type").and_then(|t| t.as_str()), Some("direct" | "block" | "dns")))
+        .and_then(|o| o.get("tag").and_then(|t| t.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| "backend config has no proxy outbound".to_string())?;
+
+    if !outbounds.iter().any(|o| o.get("tag").and_then(|t| t.as_str()) == Some("direct")) {
+        outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    }
+
+    let raw_sets = backend_cfg
+        .get("route")
+        .and_then(|r| r.get("rule_set"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let rule_sets = cached_rule_sets(raw_sets);
+    let set_tags: Vec<String> = rule_sets
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("tag").and_then(|t| t.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_geoip = set_tags.iter().any(|t| t == "geoip");
+    let has_geosite = set_tags.iter().any(|t| t == "geosite");
+
+    let mut inbounds = vec![json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": mixed_port
+    })];
+    if tun {
+        #[cfg(windows)]
+        let (mtu, stack) = (1400, "mixed");
+        #[cfg(unix)]
+        let (mtu, stack) = (1500, "system");
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "faygo0",
+            "address": ["172.19.5.1/28"],
+            "mtu": mtu,
+            "auto_route": true,
+            "strict_route": false,
+            "stack": stack
+        }));
+    }
+
+    let proxy_dns = settings
+        .dns
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1.1.1.1");
+    let routing_mode = settings.routing_mode();
+
+    let mut route_rules = vec![
+        json!({"action": "sniff"}),
+        json!({"protocol": "dns", "action": "hijack-dns"}),
+    ];
+    let mut bypass_tags = Vec::new();
+    if has_geoip {
+        bypass_tags.push("geoip");
+    }
+    if has_geosite {
+        bypass_tags.push("geosite");
+    }
+    let route_final = match routing_mode {
+        "strict" => proxy_tag.as_str(),
+        "direct" => {
+            route_rules.push(json!({"outbound": "direct"}));
+            "direct"
+        }
+        _ => {
+            if !bypass_tags.is_empty() {
+                route_rules.push(json!({"outbound": "direct", "rule_set": bypass_tags}));
+            }
+            proxy_tag.as_str()
+        }
+    };
+
+    let dns_rules = if routing_mode == "bypass" && has_geosite {
+        json!([{"rule_set": "geosite", "server": "local"}])
+    } else {
+        json!([])
+    };
+    let dns_final = if routing_mode == "direct" { "local" } else { "proxy" };
+
+    let mut route_obj = serde_json::Map::new();
+    route_obj.insert("rules".into(), json!(route_rules));
+    route_obj.insert("rule_set".into(), rule_sets);
+    route_obj.insert("final".into(), json!(route_final));
+    route_obj.insert("auto_detect_interface".into(), json!(true));
+    route_obj.insert("default_domain_resolver".into(), json!(dns_final));
+    #[cfg(unix)]
+    route_obj.insert("default_mark".into(), json!(KS_MARK));
+
+    Ok(json!({
+        "log": {
+            "level": if cfg!(windows) { "info" } else { "warn" },
+            "timestamp": true,
+            "output": logs_dir().join("sing-box.log").to_string_lossy().to_string()
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{clash_port}")
+            }
+        },
+        "dns": {
+            "servers": [
+                {"tag": "proxy", "type": "udp", "server": proxy_dns, "detour": proxy_tag},
+                {"tag": "local", "type": "local"}
+            ],
+            "rules": dns_rules,
+            "final": dns_final,
+            "strategy": "ipv4_only",
+            "independent_cache": true
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": Value::Object(route_obj)
+    }))
+}
+
+pub(crate) fn extract_entry_ip(backend_cfg: &Value) -> Option<String> {
+    backend_cfg
+        .get("outbounds")
+        .and_then(|o| o.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|o| {
+                let t = o.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if matches!(t, "direct" | "block" | "dns") {
+                    return None;
+                }
+                o.get("server").and_then(|s| s.as_str()).map(String::from)
+            })
+        })
+}
+
+pub(crate) fn extract_proxy_tag(cfg: &Value) -> String {
+    cfg.get("outbounds")
+        .and_then(|o| o.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|o| !matches!(o.get("type").and_then(|t| t.as_str()), Some("direct" | "block" | "dns")))
+                .and_then(|o| o.get("tag").and_then(|t| t.as_str()))
+        })
+        .unwrap_or("proxy")
+        .to_string()
+}
+
+// ---------------- core binary, resolvectl shim, and engine ----------------
+
+pub(crate) fn find_core() -> Result<PathBuf, String> {
+    if let Ok(s) = fs::read_to_string(config_dir().join("config.json")) {
+        if let Some(c) = serde_json::from_str::<Value>(&s)
+            .ok()
+            .and_then(|v| v.get("core").and_then(|c| c.as_str()).map(String::from))
+        {
+            let p = PathBuf::from(&c);
+            if p.is_file() {
+                return Ok(p);
+            }
+            return Err(format!("core binary in config.json not found: {c}"));
+        }
+    }
+    let core_name = if cfg!(windows) { "sing-box.exe" } else { "sing-box" };
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(core_name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(core_name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    #[cfg(unix)]
+    let fixed_list = [
+        home().join(".local/bin/sing-box"),
+        PathBuf::from("/opt/happ/bin/tun/sing-box"),
+        PathBuf::from("/usr/bin/sing-box"),
+    ];
+    #[cfg(windows)]
+    let fixed_list = [
+        data_dir().join("sing-box.exe"),
+        data_dir().join("bin").join("sing-box.exe"),
+    ];
+    for fixed in fixed_list {
+        if fixed.is_file() {
+            return Ok(fixed);
+        }
+    }
+    #[cfg(windows)]
+    {
+        return ensure_embedded_core();
+    }
+    #[cfg(unix)]
+    Err(format!("{core_name} not found in PATH or standard locations"))
+}
+
+fn ensure_resolvectl_shim() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let bin_dir = data_dir().join("bin");
+        fs::create_dir_all(&bin_dir).ok()?;
+        let shim = bin_dir.join("resolvectl");
+        if !shim.exists() {
+            fs::write(&shim, "#!/bin/sh\nexit 0\n").ok()?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&shim, fs::Permissions::from_mode(0o755));
+        }
+        Some(bin_dir)
+    }
+}
+
+pub(crate) fn pick_free_port(preferred: Option<u16>) -> u16 {
+    if let Some(p) = preferred {
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(DEFAULT_MIXED_PORT)
+}
+
+fn port_open(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+pub(crate) fn probe_tcp_ms(host: &str, port: u16) -> Option<u32> {
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let start = std::time::Instant::now();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+    Some(start.elapsed().as_millis().max(1) as u32)
+}
+
+pub(crate) fn read_tail(path: &Path, n: usize) -> Vec<String> {
+    let Ok(body) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = body.lines().map(String::from).collect();
+    if lines.len() > n {
+        lines = lines.split_off(lines.len() - n);
+    }
+    lines
+}
+
+pub(crate) fn stop_existing_engine(st: &RuntimeState, profile_path: &Path) {
+    let Some(pid) = st.pid else { return };
+    if !engine_alive(pid, st.proc_start_ticks, profile_path) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !engine_alive(pid, st.proc_start_ticks, profile_path) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+pub(crate) struct Engine {
+    pub(crate) child: Child,
+    pub(crate) pid: u32,
+    pub(crate) start_ticks: u64,
+}
+
+impl Engine {
+    pub(crate) fn start(
+        profile_path: &Path,
+        tun: bool,
+        mixed_port: u16,
+        clash_port: u16,
+    ) -> Result<Self, String> {
+        let core = find_core()?;
+        log_line(&format!(
+            "engine start: core={} profile={} tun={} mixed={} clash={}",
+            core.display(),
+            profile_path.display(),
+            tun,
+            mixed_port,
+            clash_port
+        ));
+        let mut check_cmd = Command::new(&core);
+        check_cmd.args(["check", "-c"]).arg(profile_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            check_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let check = check_cmd
+            .output()
+            .map_err(|e| format!("sing-box check failed: {e}"))?;
+        if !check.status.success() {
+            let err = String::from_utf8_lossy(&check.stderr).trim().to_string();
+            return Err(format!("invalid sing-box config: {err}"));
+        }
+
+        let _ = fs::create_dir_all(logs_dir());
+        let sb_log = logs_dir().join("sing-box.log");
+        if fs::metadata(&sb_log).map(|m| m.len()).unwrap_or(0) > 5 * 1024 * 1024 {
+            let old = logs_dir().join("sing-box.log.old");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(&sb_log, &old);
+        }
+        let stderr_path = logs_dir().join("sing-box.stderr");
+        let stderr_file = fs::File::create(&stderr_path)
+            .map_err(|e| format!("open {}: {e}", stderr_path.display()))?;
+        let stdout_file = stderr_file
+            .try_clone()
+            .map_err(|e| format!("clone stderr fd: {e}"))?;
+
+        let mut cmd = Command::new(&core);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Some(shim_dir) = ensure_resolvectl_shim() {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let new_path = if cur_path.is_empty() {
+                shim_dir.to_string_lossy().into_owned()
+            } else {
+                format!("{}:{cur_path}", shim_dir.display())
+            };
+            cmd.env("PATH", new_path);
+        }
+        let mut child = cmd
+            .arg("run")
+            .arg("-c")
+            .arg(profile_path)
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .map_err(|e| format!("spawn sing-box failed: {e}"))?;
+
+        let pid = child.id();
+        #[cfg(windows)]
+        let wait_secs = 20;
+        #[cfg(unix)]
+        let wait_secs = 8;
+        let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = read_tail(&stderr_path, 8).join(" | ");
+                return Err(if tail.is_empty() {
+                    format!("sing-box exited early ({status})")
+                } else {
+                    format!("sing-box exited ({status}): {tail}")
+                });
+            }
+            #[cfg(unix)]
+            let tun_ok = !tun || Path::new("/sys/class/net/faygo0").exists();
+            #[cfg(windows)]
+            let tun_ok = true;
+            if tun_ok && port_open(mixed_port) && port_open(clash_port) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let tail = read_tail(&stderr_path, 8).join(" | ");
+                return Err(if tail.is_empty() {
+                    "sing-box timed out waiting for TUN/ports".into()
+                } else {
+                    format!("sing-box startup timeout: {tail}")
+                });
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+
+        let start_ticks = proc_start_ticks(pid).unwrap_or(0);
+        Ok(Self {
+            child,
+            pid,
+            start_ticks,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_header_token_and_hwid_syntax() {
+        assert_eq!(
+            validate_header_token("  11111111-2222-3333-4444-555555555555  ").unwrap(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert!(validate_header_token("").is_err());
+        assert!(validate_header_token("bad key with space").is_err());
+        assert_eq!(validate_header_hwid("   ").unwrap(), None);
+        assert_eq!(
+            validate_header_hwid("mamu-razraba-ebal-vibecodera-sdelau-port-na-linux").unwrap(),
+            Some("mamu-razraba-ebal-vibecodera-sdelau-port-na-linux".to_string())
+        );
+        assert!(validate_header_hwid("bad\nhwid").is_err());
+    }
+
+    #[test]
+    fn merge_config_validates_outbounds_and_bypass_dns() {
+        let backend = json!({
+            "outbounds": [
+                {"type": "vless", "tag": "proxy", "server": "1.2.3.4"},
+                {"type": "direct", "tag": "direct"}
+            ],
+            "route": {
+                "rule_set": [
+                    {"type": "local", "tag": "geoip", "format": "binary", "path": "/tmp/geoip.srs"},
+                    {"type": "local", "tag": "geosite", "format": "binary", "path": "/tmp/geosite.srs"}
+                ]
+            }
+        });
+        let settings = Settings {
+            dns: Some("1.1.1.1".into()),
+            kill_switch: false,
+            ks_block_lan: false,
+            ks_strict_dns: false,
+            always_on: false,
+            routing: Some("bypass".into()),
+            last_gate: Some(2),
+            win_tun: None,
+        };
+        let cfg = merge_config(&backend, true, &settings, 2080, 19090).unwrap();
+        assert_eq!(cfg["dns"]["final"], "proxy");
+        assert_eq!(cfg["dns"]["rules"][0]["server"], "local");
+        assert_eq!(cfg["dns"]["servers"][0]["detour"], "proxy");
+        assert_eq!(cfg["route"]["final"], "proxy");
+        #[cfg(unix)]
+        assert_eq!(cfg["route"]["default_mark"], KS_MARK);
+        assert_eq!(cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:19090");
+        assert_eq!(cfg["inbounds"][1]["type"], "tun");
+        assert_eq!(cfg["inbounds"][1]["address"], json!(["172.19.5.1/28"]));
+    }
+
+    #[test]
+    fn ks_plan_render_is_bounded_and_starts_with_lan() {
+        let mut plan = KsPlan {
+            allow_lan: true,
+            ..Default::default()
+        };
+        plan.vpn.insert("1.2.3.4".parse().unwrap());
+        plan.ctl.insert("185.65.148.47".parse().unwrap());
+        plan.dns.insert("8.8.8.8".parse().unwrap());
+        let out = plan.render();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.first().copied(), Some("lan 1"));
+        assert!(lines.contains(&"vpn 1.2.3.4"));
+        assert!(lines.contains(&"ctl 185.65.148.47"));
+        assert!(lines.contains(&"dns 8.8.8.8"));
+        assert!(lines.len() <= 64);
+    }
+
+    #[test]
+    fn merge_config_skips_missing_rule_sets() {
+        let backend = json!({
+            "outbounds": [{"type": "vless", "tag": "vless-out", "server": "1.2.3.4"}]
+        });
+        let settings = Settings::default();
+        let cfg = merge_config(&backend, false, &settings, 2080, 19090).unwrap();
+        assert_eq!(cfg["dns"]["rules"], json!([]));
+        assert_eq!(cfg["route"]["final"], "vless-out");
+    }
+
+    #[test]
+    fn proc_start_ticks_self_nonzero() {
+        let pid = std::process::id();
+        assert!(proc_start_ticks(pid).is_some());
+    }
+}
+
+// ---------------- health probes (clash_api + exit IP) ----------------
+
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let line_rel = body[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "malformed chunked header".to_string())?;
+        let size_line = std::str::from_utf8(&body[pos..pos + line_rel])
+            .map_err(|e| format!("chunked utf8: {e}"))?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|e| format!("chunked size '{hex}': {e}"))?;
+        pos += line_rel + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if pos + size + 2 > body.len() {
+            return Err("truncated chunked body".to_string());
+        }
+        out.extend_from_slice(&body[pos..pos + size]);
+        pos += size + 2;
+    }
+    Err("missing zero-length terminating chunk".to_string())
+}
+
+fn parse_http_json_response(raw: &[u8]) -> Result<Value, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed clash_api HTTP response".to_string())?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|e| format!("clash_api head: {e}"))?;
+    let body_raw = &raw[split + 4..];
+    let code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let is_chunked = head.lines().any(|l| {
+        if let Some((k, v)) = l.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let decoded;
+    let body_bytes = if is_chunked {
+        decoded = decode_chunked(body_raw)?;
+        decoded.as_slice()
+    } else {
+        body_raw
+    };
+    let body_str = std::str::from_utf8(body_bytes).map_err(|e| format!("clash_api utf8: {e}"))?;
+    if !(200..300).contains(&code) {
+        return Err(format!("clash_api HTTP {code}: {}", body_str.trim()));
+    }
+    serde_json::from_str(body_str.trim()).map_err(|e| format!("clash_api JSON: {e}"))
+}
+
+fn http_get_local(port: u16, path: &str, timeout: Duration) -> Result<Value, String> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| format!("clash_api connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    parse_http_json_response(&raw)
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::parse_http_json_response;
+
+    #[test]
+    fn parses_chunked_clash_api_response() {
+        let chunk1 = br#"{"downloadTotal":12117464,"#;
+        let chunk2 = br#""uploadTotal":164048551}"#;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        raw.extend_from_slice(format!("{:x}\r\n", chunk1.len()).as_bytes());
+        raw.extend_from_slice(chunk1);
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(format!("{:x}\r\n", chunk2.len()).as_bytes());
+        raw.extend_from_slice(chunk2);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let v = parse_http_json_response(&raw).expect("chunked JSON should parse");
+        assert_eq!(v["downloadTotal"].as_u64(), Some(12117464));
+        assert_eq!(v["uploadTotal"].as_u64(), Some(164048551));
+    }
+
+    #[test]
+    fn parses_plain_clash_api_response() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"delay\":102}";
+        let v = parse_http_json_response(raw).expect("plain JSON should parse");
+        assert_eq!(v["delay"].as_u64(), Some(102));
+    }
+}
+
+pub(crate) fn probe_delay(clash_port: u16, proxy_tag: &str) -> Result<u32, String> {
+    let urls = [
+        "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+        "http%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
+    ];
+    let mut last_err = String::from("probe failed");
+    for u in urls {
+        let path = format!("/proxies/{proxy_tag}/delay?timeout=5000&url={u}");
+        match http_get_local(clash_port, &path, Duration::from_millis(6000)) {
+            Ok(v) => {
+                if let Some(d) = v.get("delay").and_then(|d| d.as_u64()) {
+                    return Ok(d as u32);
+                }
+                last_err = v
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("delay missing")
+                    .to_string();
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+pub(crate) fn fetch_traffic(clash_port: u16) -> Option<(u64, u64)> {
+    let v = http_get_local(clash_port, "/connections", Duration::from_secs(2)).ok()?;
+    let rx = v.get("downloadTotal").and_then(|n| n.as_u64()).unwrap_or(0);
+    let tx = v.get("uploadTotal").and_then(|n| n.as_u64()).unwrap_or(0);
+    Some((rx, tx))
+}
+
+pub(crate) fn fetch_exit_ip(mixed_port: u16) -> Option<String> {
+    let addr: SocketAddr = ([127, 0, 0, 1], mixed_port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = "GET http://api.ipify.org/ HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n";
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    let status_ok = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .map(|c| c == "200")
+        .unwrap_or(false);
+    if !status_ok {
+        return None;
+    }
+    let ip = body.trim();
+    ip.parse::<IpAddr>().ok().map(|parsed| parsed.to_string())
+}
+
+// ---------------- kill switch (nftables via root helper) ----------------
+
+pub(crate) const KS_HELPER: &str = "/usr/local/libexec/faygo-killswitch";
+pub(crate) const KS_MARKER: &str = "/run/faygo-killswitch.armed";
+pub(crate) const KS_MARK: u32 = 0x6667;
+const SUDO: &str = "/usr/sbin/sudo";
+const PKEXEC: &str = "/usr/sbin/pkexec";
+const API_HOST: &str = "faygoconnect.com";
+const API_SEED_IPS: &[&str] = &["185.65.148.47"];
+pub(crate) const KS_HELPER_SH: &str = include_str!("../packaging/faygo-killswitch.sh");
+pub(crate) const KS_INSTALL_SH: &str = include_str!("../packaging/ks-install.sh");
+pub(crate) const KS_UNINSTALL_SH: &str = include_str!("../packaging/ks-uninstall.sh");
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KsAvail {
+    Ready,
+    NotInstalled,
+    NotAuthorized,
+    Insecure,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(crate) enum KsStatus {
+    Disabled { avail: KsAvail },
+    Unavailable { avail: KsAvail },
+    Standby,
+    Armed,
+    Blocking { since: u64 },
+    Error { message: String },
+    Orphaned,
+}
+
+pub(crate) fn ks_availability() -> KsAvail {
+    #[cfg(windows)]
+    {
+        return KsAvail::NotInstalled;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for p in [KS_HELPER, "/usr/local/libexec"] {
+            match fs::metadata(p) {
+                Err(_) if p == KS_HELPER => return KsAvail::NotInstalled,
+                Ok(m) if m.uid() != 0 || m.mode() & 0o022 != 0 => return KsAvail::Insecure,
+                _ => {}
+            }
+        }
+        let ok = Command::new(SUDO)
+            .args(["-n", "-l", KS_HELPER, "status"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            KsAvail::Ready
+        } else {
+            KsAvail::NotAuthorized
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct KsPlan {
+    pub(crate) vpn: BTreeSet<IpAddr>,
+    pub(crate) ctl: BTreeSet<IpAddr>,
+    pub(crate) dns: BTreeSet<IpAddr>,
+    pub(crate) allow_lan: bool,
+}
+
+impl KsPlan {
+    pub(crate) fn render(&self) -> String {
+        let mut s = format!("lan {}\n", self.allow_lan as u8);
+        for (k, set) in [("vpn", &self.vpn), ("ctl", &self.ctl), ("dns", &self.dns)] {
+            for ip in set.iter().take(20) {
+                s.push_str(&format!("{k} {ip}\n"));
+            }
+        }
+        s
+    }
+}
+
+fn ks_helper(verb: &str, stdin: Option<&str>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let _ = (verb, stdin);
+        return Err("kill switch is only supported on Linux".into());
+    }
+    #[cfg(unix)]
+    {
+        let mut child = Command::new(SUDO)
+            .args(["-n", KS_HELPER, verb])
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("sudo: {e}"))?;
+        if let (Some(body), Some(mut si)) = (stdin, child.stdin.take()) {
+            si.write_all(body.as_bytes())
+                .map_err(|e| format!("helper stdin: {e}"))?;
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(format!(
+                "kill switch {verb}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+pub(crate) fn ks_apply(p: &KsPlan) -> Result<(), String> {
+    ks_helper("enable", Some(&p.render())).map(drop)
+}
+
+pub(crate) fn ks_disable() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    ks_helper("disable", None).map(drop)
+}
+
+pub(crate) fn ks_is_armed() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    ks_helper("status", None).map(|s| s == "armed")
+}
+
+pub(crate) fn ks_marker_present() -> bool {
+    #[cfg(windows)]
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    Path::new(KS_MARKER).exists()
+}
+
+pub(crate) enum Elevate {
+    Pkexec,
+    Sudo,
+}
+
+fn run_elevated(how: Elevate, script: &str, stdin: &str) -> Result<(), String> {
+    let bin = match how {
+        Elevate::Pkexec => PKEXEC,
+        Elevate::Sudo => SUDO,
+    };
+    let mut child = Command::new(bin)
+        .args(["/bin/sh", "-c", script, "faygo-ks"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "no stdin".to_string())?
+        .write_all(stdin.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    match (out.status.success(), out.status.code()) {
+        (true, _) => Ok(()),
+        (_, Some(126)) => Err("authorization cancelled".into()),
+        (_, Some(127)) => Err("no polkit agent — run `faygo kill-switch install` in a terminal".into()),
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
+}
+
+pub(crate) fn ks_install(how: Elevate) -> Result<(), String> {
+    run_elevated(how, KS_INSTALL_SH, KS_HELPER_SH)
+}
+
+pub(crate) fn ks_uninstall(how: Elevate) -> Result<(), String> {
+    run_elevated(how, KS_UNINSTALL_SH, "")
+}
+
+pub(crate) fn resolve_ips(host: &str) -> Vec<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    (host, 443)
+        .to_socket_addrs()
+        .map(|it| it.map(|a| a.ip()).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn system_dns_servers() -> Vec<IpAddr> {
+    for f in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
+        let v: Vec<IpAddr> = fs::read_to_string(f)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("nameserver"))
+            .filter_map(|r| r.trim().split('%').next()?.parse().ok())
+            .filter(|ip: &IpAddr| !ip.is_loopback())
+            .collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn extract_proxy_servers(cfg: &Value) -> Vec<String> {
+    cfg.get("outbounds")
+        .and_then(|o| o.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|o| {
+                    !matches!(
+                        o.get("type").and_then(|t| t.as_str()),
+                        Some("direct" | "block" | "dns" | "selector" | "urltest")
+                    )
+                })
+                .filter_map(|o| o.get("server").and_then(|s| s.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct KsPins {
+    pub(crate) api: Vec<IpAddr>,
+    pub(crate) gates: BTreeMap<String, Vec<IpAddr>>,
+}
+
+impl KsPins {
+    fn path() -> PathBuf {
+        state_dir().join("ks_pins.json")
+    }
+    pub(crate) fn load() -> Self {
+        fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) {
+        let _ = write_atomic(&Self::path(), serde_json::to_vec(self).unwrap_or_default().as_slice());
+    }
+    pub(crate) fn refresh_api() {
+        let ips = resolve_ips(API_HOST);
+        if !ips.is_empty() {
+            let mut p = Self::load();
+            p.api = ips;
+            p.save();
+        }
+    }
+    pub(crate) fn record_gate(gate_id: i64, ips: &[IpAddr]) {
+        if ips.is_empty() {
+            return;
+        }
+        let mut p = Self::load();
+        p.gates.insert(gate_id.to_string(), ips.to_vec());
+        p.save();
+    }
+}
+
+pub(crate) fn ks_plan(gate_id: i64, fresh_vpn: &[IpAddr], s: &Settings) -> KsPlan {
+    let pins = KsPins::load();
+    let mut p = KsPlan {
+        allow_lan: !s.ks_block_lan,
+        ..Default::default()
+    };
+    p.vpn.extend(fresh_vpn.iter().copied());
+    p.vpn
+        .extend(pins.gates.get(&gate_id.to_string()).into_iter().flatten().copied());
+    p.ctl.extend(pins.api.iter().copied());
+    if p.ctl.is_empty() {
+        p.ctl
+            .extend(API_SEED_IPS.iter().filter_map(|s| s.parse::<IpAddr>().ok()));
+    }
+    if !s.ks_strict_dns {
+        p.dns.extend(system_dns_servers());
+    }
+    p
+}
