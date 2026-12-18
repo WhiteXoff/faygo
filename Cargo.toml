@@ -1,6 +1,6 @@
 [package]
 name = "faygo"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 
 # Single binary: `faygo` with no args opens the GUI, `faygo <verb>` runs the CLI.

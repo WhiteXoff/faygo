@@ -10,12 +10,13 @@
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const kv = env.LOGS_KV || env.lo;
 
     if (request.method === "GET") {
       if (env.READ_TOKEN && url.searchParams.get("key") !== env.READ_TOKEN) {
         return new Response("Forbidden (pass ?key=...)", { status: 403 });
       }
-      if (!env.LOGS_KV) {
+      if (!kv) {
         return new Response(
           "Worker is up. Bind a KV Namespace named LOGS_KV in Worker Settings -> Bindings to view logs here.",
           { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } }
@@ -23,11 +24,11 @@ export default {
       }
 
       const limit = Math.min(Number(url.searchParams.get("limit") || "15"), 50);
-      const list = await env.LOGS_KV.list({ prefix: "log:", limit: 100 });
+      const list = await kv.list({ prefix: "log:", limit: 100 });
       const keys = list.keys.map((k) => k.name).sort().reverse().slice(0, limit);
       const chunks = await Promise.all(
         keys.map(async (k) => {
-          const val = await env.LOGS_KV.get(k);
+          const val = await kv.get(k);
           return `=== ${k} ===\n${val || ""}\n`;
         })
       );
@@ -63,9 +64,9 @@ export default {
 
     const tasks = [];
 
-    if (env.LOGS_KV) {
+    if (kv) {
       tasks.push(
-        env.LOGS_KV.put(`log:${ts}:${hwid}`, full, { expirationTtl: 60 * 60 * 24 * 7 })
+        kv.put(`log:${ts}:${hwid}`, full, { expirationTtl: 60 * 60 * 24 * 7 })
       );
     }
 

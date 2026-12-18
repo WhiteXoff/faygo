@@ -619,6 +619,7 @@ pub(crate) struct Settings {
     pub(crate) win_tun: Option<bool>,
     pub(crate) log_endpoint: Option<String>,
     pub(crate) auto_send_logs: Option<bool>,
+    pub(crate) sandbox_probe: Option<bool>,
 }
 
 impl Settings {
@@ -680,6 +681,10 @@ impl Settings {
 
     pub(crate) fn use_auto_send_logs(&self) -> bool {
         self.auto_send_logs.unwrap_or(cfg!(windows))
+    }
+
+    pub(crate) fn use_sandbox_probe(&self) -> bool {
+        self.sandbox_probe.unwrap_or(cfg!(windows))
     }
 }
 
@@ -2278,24 +2283,449 @@ pub(crate) fn build_diagnostic_report(reason: &str) -> String {
         hw
     ));
 
-    let fg_log = read_tail(&logs_dir().join("faygo.log"), 35);
+    let diag_log = read_tail(&logs_dir().join("diag.log"), 15);
+    if !diag_log.is_empty() {
+        out.push("--- net diag ---".into());
+        for line in diag_log {
+            out.push(redact_secrets(&line, raw_tok.as_deref()));
+        }
+    }
+
+    let sb_probe = read_tail(&logs_dir().join("sandbox.log"), 15);
+    if !sb_probe.is_empty() {
+        out.push("--- sandbox ---".into());
+        for line in sb_probe {
+            out.push(redact_secrets(&line, raw_tok.as_deref()));
+        }
+    }
+
+    let fg_log = read_tail(&logs_dir().join("faygo.log"), 25);
     if !fg_log.is_empty() {
         out.push("--- faygo log ---".into());
         for line in fg_log {
             out.push(redact_secrets(&line, raw_tok.as_deref()));
         }
     }
-    let sb_err = read_tail(&logs_dir().join("sing-box.stderr"), 20);
+    let sb_err = read_tail(&logs_dir().join("sing-box.stderr"), 15);
     if !sb_err.is_empty() {
         out.push("--- sing-box stderr ---".into());
         out.extend(sb_err);
     }
-    let sb_log = read_tail(&logs_dir().join("sing-box.log"), 35);
+    let sb_log = read_tail(&logs_dir().join("sing-box.log"), 30);
     if !sb_log.is_empty() {
         out.push("--- sing-box log ---".into());
         out.extend(sb_log);
     }
     truncate_utf8(&out.join("\n"), REPORT_MAX_BYTES)
+}
+
+fn core_version_line(bin: &Path) -> String {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let first = txt.lines().find(|l| !l.trim().is_empty()).unwrap_or("?");
+            let err = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                first.trim().to_string()
+            } else {
+                format!("exit={:?} {}", out.status.code(), trunc_log(err.trim(), 80))
+            }
+        }
+        Err(e) => format!("exec err: {e}"),
+    }
+}
+
+/// Runs a non-invasive network + core diagnostic sweep (core binary, DNS, API, all gate TCP:443),
+/// persists a masked snapshot to `logs_dir()/diag.log`, and returns the formatted report section.
+pub(crate) fn run_network_diagnostics() -> String {
+    let raw_tok = auth_load()
+        .token
+        .or_else(|| std::env::var("FAYGO_TOKEN").ok());
+    let st = Settings::load();
+    let mut lines = Vec::new();
+    lines.push(format!("ts={} os={} ver={}", unix_now(), std::env::consts::OS, env!("CARGO_PKG_VERSION")));
+
+    match find_core() {
+        Ok(bin) => {
+            let ver = core_version_line(&bin);
+            #[cfg(windows)]
+            let wintun = bin.parent().map(|d| d.join("wintun.dll").is_file()).unwrap_or(false);
+            #[cfg(unix)]
+            let wintun = true;
+            lines.push(format!("core=ok path={} ver=\"{}\" wintun={}", bin.display(), ver, wintun));
+        }
+        Err(e) => lines.push(format!("core=ERR {}", trunc_log(&e, 120))),
+    }
+
+    let sys_dns: Vec<String> = system_dns_servers().into_iter().map(|ip| ip.to_string()).collect();
+    lines.push(format!(
+        "sys_dns=[{}]",
+        if sys_dns.is_empty() { "none".into() } else { sys_dns.join(", ") }
+    ));
+
+    let dns_checks: Vec<String> = ["faygoconnect.com", "www.youtube.com", "discord.com"]
+        .into_iter()
+        .map(|host| {
+            let t0 = std::time::Instant::now();
+            let ips = resolve_ips(host);
+            let ms = t0.elapsed().as_millis();
+            format!("{host}={}({ms}ms)", ips.len())
+        })
+        .collect();
+    lines.push(format!("dns_resolve: {}", dns_checks.join(" | ")));
+
+    let t_prof = std::time::Instant::now();
+    match fetch_profile() {
+        Ok(p) => lines.push(format!(
+            "api_profile=ok ({}ms) name={} used={}MB exp={}",
+            t_prof.elapsed().as_millis(),
+            p.name,
+            p.data_usage / (1024 * 1024),
+            p.expiration_at
+        )),
+        Err(e) => lines.push(format!(
+            "api_profile=ERR ({}ms) {}",
+            t_prof.elapsed().as_millis(),
+            redact_secrets(&trunc_log(&e, 120), raw_tok.as_deref())
+        )),
+    }
+
+    let t_locs = std::time::Instant::now();
+    let (locs, locs_src) = match fetch_locations() {
+        Ok(v) => {
+            lines.push(format!("api_locs=ok ({}ms) count={}", t_locs.elapsed().as_millis(), v.len()));
+            (v, "live")
+        }
+        Err(e) => {
+            lines.push(format!(
+                "api_locs=ERR ({}ms) {}",
+                t_locs.elapsed().as_millis(),
+                redact_secrets(&trunc_log(&e, 120), raw_tok.as_deref())
+            ));
+            (load_cached_locations(), "cache")
+        }
+    };
+
+    let mut targets: Vec<(i64, String, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for loc in &locs {
+        for gw in &loc.gateways {
+            let key = (loc.id, gw.address.clone());
+            if seen.insert(key) {
+                let code = if loc.shortname.is_empty() {
+                    loc.name.clone()
+                } else {
+                    loc.shortname.clone()
+                };
+                targets.push((loc.id, code, gw.address.clone()));
+                break;
+            }
+        }
+        if targets.len() >= 28 {
+            break;
+        }
+    }
+
+    if targets.is_empty() {
+        lines.push(format!("gates_tcp443 ({locs_src}): none (no live or cached locations)"));
+    } else {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(id, code, addr)| {
+                std::thread::spawn(move || (id, code, addr.clone(), probe_tcp_ms(&addr, 443)))
+            })
+            .collect();
+        let mut results = Vec::new();
+        for h in handles {
+            if let Ok(r) = h.join() {
+                results.push(r);
+            }
+        }
+        results.sort_by_key(|(id, _, _, _)| *id);
+        let ok_cnt = results.iter().filter(|(_, _, _, ms)| ms.is_some()).count();
+        let total = results.len();
+        let summary: Vec<String> = results
+            .into_iter()
+            .map(|(id, code, addr, ms)| match ms {
+                Some(v) => format!("#{id}:{code}({addr})={v}ms"),
+                None => format!("#{id}:{code}({addr})=FAIL"),
+            })
+            .collect();
+        lines.push(format!("gates_tcp443 ({locs_src} {ok_cnt}/{total}):"));
+        for chunk in summary.chunks(4) {
+            lines.push(format!("  {}", chunk.join(" | ")));
+        }
+    }
+
+    lines.push(format!(
+        "diag_endpoint={}",
+        st.resolved_log_endpoint().unwrap_or_else(|| "(none)".into())
+    ));
+
+    let body = lines.join("\n");
+    let _ = fs::create_dir_all(logs_dir());
+    let _ = write_atomic(&logs_dir().join("diag.log"), body.as_bytes());
+    log_line("diag sweep complete");
+    body
+}
+
+pub(crate) struct SandboxOutcome {
+    pub(crate) ok: bool,
+    pub(crate) auth_rejected: bool,
+    pub(crate) summary: String,
+}
+
+pub(crate) fn build_sandbox_config(
+    backend_cfg: &Value,
+    settings: &Settings,
+    mixed_port: u16,
+    clash_port: u16,
+    sandbox_log_path: &Path,
+) -> Result<Value, String> {
+    let mut merged = merge_config(backend_cfg, false, settings, mixed_port, clash_port)?;
+    if let Some(log_obj) = merged.get_mut("log").and_then(|v| v.as_object_mut()) {
+        log_obj.insert(
+            "output".into(),
+            json!(sandbox_log_path.to_string_lossy().to_string()),
+        );
+    }
+    Ok(merged)
+}
+
+/// Launches an isolated localhost-only `sing-box` sandbox instance (`tun = false`, zero system proxy,
+/// ephemeral `127.0.0.1` ports), tests proxy delay + exit IP through that sandbox, kills the child,
+/// and records a masked trace to `logs_dir()/sandbox.log`. Never intercepts OS traffic.
+pub(crate) fn run_sandbox_probe(preferred_gate: Option<i64>) -> SandboxOutcome {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SANDBOX_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    struct BusyReset<'a>(&'a AtomicBool);
+    impl Drop for BusyReset<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    if SANDBOX_ACTIVE.swap(true, Ordering::AcqRel) {
+        return SandboxOutcome {
+            ok: false,
+            auth_rejected: false,
+            summary: "sandbox probe already running".into(),
+        };
+    }
+    let _busy_guard = BusyReset(&SANDBOX_ACTIVE);
+
+    let raw_tok = auth_load()
+        .token
+        .or_else(|| std::env::var("FAYGO_TOKEN").ok());
+    let settings = Settings::load();
+    let gate_id = preferred_gate.or(settings.last_gate).unwrap_or(2);
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "ts={} mode=sandbox-no-hijack gate={} os={} ver={}",
+        unix_now(),
+        gate_id,
+        std::env::consts::OS,
+        env!("CARGO_PKG_VERSION")
+    ));
+
+    let finish = |ok: bool, auth_rejected: bool, mut log_lines: Vec<String>| -> SandboxOutcome {
+        let joined = redact_secrets(&log_lines.join("\n"), raw_tok.as_deref());
+        let _ = fs::create_dir_all(logs_dir());
+        let _ = write_atomic(&logs_dir().join("sandbox.log"), joined.as_bytes());
+        let headline = log_lines
+            .pop()
+            .unwrap_or_else(|| "sandbox finished".into());
+        let headline_clean = redact_secrets(&headline, raw_tok.as_deref());
+        log_line(&format!("sandbox: {headline_clean}"));
+        SandboxOutcome {
+            ok,
+            auth_rejected,
+            summary: headline_clean,
+        }
+    };
+
+    let resp = match api_json("GET", &format!("/public/connection/connect?gate_id={gate_id}")) {
+        Ok(v) => v,
+        Err(e) => {
+            let auth_rej = e.contains("401")
+                || e.contains("403")
+                || e.contains("404")
+                || e.contains("Invalid access")
+                || e.contains("FAYGO_TOKEN")
+                || e.contains("hwIDs");
+            lines.push(format!("result=ERR step=api err={}", trunc_log(&e, 140)));
+            return finish(false, auth_rej, lines);
+        }
+    };
+
+    let backend_cfg = &resp["configuration"];
+    let entry_ip = extract_entry_ip(backend_cfg).unwrap_or_else(|| "?".into());
+    let sb_mixed = pick_free_port(None);
+    let mut sb_clash = pick_free_port(None);
+    if sb_clash == sb_mixed {
+        sb_clash = pick_free_port(Some(sb_mixed.saturating_add(1)));
+    }
+
+    let sb_log_path = logs_dir().join("sandbox-sing-box.log");
+    let sb_stderr_path = logs_dir().join("sandbox.stderr");
+    let _ = fs::create_dir_all(logs_dir());
+    let _ = fs::write(&sb_log_path, "");
+
+    let merged = match build_sandbox_config(backend_cfg, &settings, sb_mixed, sb_clash, &sb_log_path) {
+        Ok(v) => v,
+        Err(e) => {
+            if !matches!(DesiredState::load(), DesiredState::On { .. }) {
+                let _ = api_json("GET", "/public/connection/disconnect");
+            }
+            lines.push(format!("result=ERR step=merge entry={entry_ip} err={}", trunc_log(&e, 120)));
+            return finish(false, false, lines);
+        }
+    };
+
+    let proxy_tag = extract_proxy_tag(&merged);
+    let profile_path = profiles_dir().join("sandbox.json");
+    let cfg_bytes = serde_json::to_string_pretty(&merged).unwrap_or_default();
+    if let Err(e) = write_atomic(&profile_path, cfg_bytes.as_bytes()) {
+        if !matches!(DesiredState::load(), DesiredState::On { .. }) {
+            let _ = api_json("GET", "/public/connection/disconnect");
+        }
+        lines.push(format!("result=ERR step=write_cfg err={e}"));
+        return finish(false, false, lines);
+    }
+
+    let core_bin = match find_core() {
+        Ok(b) => b,
+        Err(e) => {
+            lines.push(format!("result=ERR step=find_core err={}", trunc_log(&e, 120)));
+            return finish(false, false, lines);
+        }
+    };
+
+    let mut check_cmd = Command::new(&core_bin);
+    check_cmd.args(["check", "-c"]).arg(&profile_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        check_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(chk) = check_cmd.output() {
+        if !chk.status.success() {
+            let err = String::from_utf8_lossy(&chk.stderr).trim().to_string();
+            lines.push(format!("result=ERR step=check err={}", trunc_log(&err, 120)));
+            return finish(false, false, lines);
+        }
+    }
+
+    let Ok(stderr_file) = fs::File::create(&sb_stderr_path) else {
+        lines.push("result=ERR step=stderr_open".into());
+        return finish(false, false, lines);
+    };
+    let Ok(stdout_file) = stderr_file.try_clone() else {
+        lines.push("result=ERR step=stderr_clone".into());
+        return finish(false, false, lines);
+    };
+
+    let mut cmd = Command::new(&core_bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Some(shim_dir) = ensure_resolvectl_shim() {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = if cur_path.is_empty() {
+            shim_dir.to_string_lossy().into_owned()
+        } else {
+            format!("{}:{cur_path}", shim_dir.display())
+        };
+        cmd.env("PATH", new_path);
+    }
+
+    let mut child = match cmd
+        .arg("run")
+        .arg("-c")
+        .arg(&profile_path)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            lines.push(format!("result=ERR step=spawn err={e}"));
+            return finish(false, false, lines);
+        }
+    };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut ready_err: Option<String> = None;
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            let tail = read_tail(&sb_stderr_path, 4).join(" | ");
+            ready_err = Some(format!("exited ({st}) {tail}"));
+            break;
+        }
+        if port_open(sb_mixed) && port_open(sb_clash) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            ready_err = Some("ports startup timeout".into());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    let (ok, summary_line) = if let Some(err) = ready_err {
+        let _ = child.kill();
+        let _ = child.wait();
+        (false, format!("result=ERR step=boot entry={entry_ip} err={}", trunc_log(&err, 120)))
+    } else {
+        std::thread::sleep(Duration::from_millis(350));
+        let delay = probe_delay(sb_clash, &proxy_tag);
+        let exit_ip = fetch_exit_ip(sb_mixed);
+        let _ = child.kill();
+        let _ = child.wait();
+        match (&delay, &exit_ip) {
+            (Ok(ms), Some(ip)) => (
+                true,
+                format!("result=OK entry={entry_ip} exit={ip} delay={ms}ms"),
+            ),
+            (Ok(ms), None) => (
+                true,
+                format!("result=PARTIAL entry={entry_ip} delay={ms}ms exit_ip=ERR"),
+            ),
+            (Err(de), Some(ip)) => (
+                true,
+                format!("result=PARTIAL entry={entry_ip} exit={ip} delay_err={}", trunc_log(de, 80)),
+            ),
+            (Err(de), None) => (
+                false,
+                format!("result=FAIL entry={entry_ip} delay_err={} exit_ip=ERR", trunc_log(de, 90)),
+            ),
+        }
+    };
+
+    if !matches!(DesiredState::load(), DesiredState::On { .. }) {
+        let _ = api_json("GET", "/public/connection/disconnect");
+    }
+
+    for l in read_tail(&sb_log_path, 8) {
+        lines.push(format!("sb: {}", trunc_log(&l, 150)));
+    }
+    if !ok {
+        for l in read_tail(&sb_stderr_path, 4) {
+            lines.push(format!("err: {}", trunc_log(&l, 150)));
+        }
+    }
+    lines.push(summary_line);
+    finish(ok, false, lines)
 }
 
 #[cfg(unix)]
@@ -2435,5 +2865,24 @@ mod diag_tests {
         let bounded = truncate_utf8(&big, 5800);
         assert!(bounded.len() <= 5840);
         assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn build_sandbox_config_has_no_tun_inbound() {
+        let backend = json!({
+            "outbounds": [
+                {"type": "vless", "tag": "proxy", "server": "1.2.3.4"},
+                {"type": "direct", "tag": "direct"}
+            ],
+            "route": {"rule_set": []}
+        });
+        let settings = Settings::default();
+        let sb_log = PathBuf::from("/tmp/faygo-sandbox-test.log");
+        let cfg = build_sandbox_config(&backend, &settings, 41234, 41235, &sb_log).unwrap();
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 1);
+        assert_eq!(inbounds[0]["type"].as_str(), Some("mixed"));
+        assert!(!inbounds.iter().any(|i| i["type"].as_str() == Some("tun")));
+        assert_eq!(cfg["log"]["output"].as_str(), Some("/tmp/faygo-sandbox-test.log"));
     }
 }

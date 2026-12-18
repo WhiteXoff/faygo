@@ -125,6 +125,10 @@ enum SupMsg {
         exit_ip: Option<String>,
     },
     ProbeNow,
+    SandboxDone {
+        ok: bool,
+        auth_rejected: bool,
+    },
     Quit,
 }
 
@@ -850,6 +854,8 @@ pub(crate) fn run() -> i32 {
     let mut last_probe = Instant::now();
     let mut probe_in_flight = false;
     let mut connect_in_flight = false;
+    let mut sandbox_in_flight = false;
+    let mut next_sandbox_at = Instant::now() + Duration::from_secs(15);
 
     // Clean any stale engine left by a previous daemon crash before evaluating desired state.
     let old_rt = RuntimeState::load();
@@ -902,6 +908,7 @@ pub(crate) fn run() -> i32 {
                     desired = DesiredState::On { gate_id, tun };
                     let _ = desired.save();
                     let _ = Settings::save_key("last_gate", json!(gate_id));
+                    next_sandbox_at = Instant::now() + Duration::from_secs(180);
                     gen_id = gen_id.wrapping_add(1);
                     attempt = 1;
                     recovery_count = 0;
@@ -952,6 +959,7 @@ pub(crate) fn run() -> i32 {
                         eng.stop();
                     }
                     ks.reconcile(&desired);
+                    next_sandbox_at = Instant::now() + Duration::from_secs(180);
                     std::thread::spawn(|| {
                         let _ = core::api_json("GET", "/public/connection/disconnect");
                     });
@@ -1154,15 +1162,33 @@ pub(crate) fn run() -> i32 {
                                         core::flush_pending_report_async();
                                     }
                                 }
-                                let wait_s = backoff_secs(attempt);
-                                retry_at = Some(Instant::now() + Duration::from_secs(wait_s as u64));
-                                state = ConnState::Reconnecting {
-                                    gate_id: next_gate,
-                                    gate_name: core::resolve_gate_name(next_gate, None),
-                                    attempt,
-                                    retry_in_s: wait_s,
-                                    reason: err,
-                                };
+                                if attempt >= 5
+                                    && Settings::load().use_sandbox_probe()
+                                    && !matches!(ks.status(), KsStatus::Armed { .. })
+                                {
+                                    core::log_line(
+                                        "connect failed 5x; pausing TUN loop for background sandbox probe",
+                                    );
+                                    desired = DesiredState::Off;
+                                    let _ = desired.save();
+                                    retry_at = None;
+                                    next_sandbox_at = Instant::now() + Duration::from_secs(10);
+                                    state = ConnState::Disconnected {
+                                        last_error: Some(format!(
+                                            "Пауза после 5 сбоев · автотест в песочнице: {err}"
+                                        )),
+                                    };
+                                } else {
+                                    let wait_s = backoff_secs(attempt);
+                                    retry_at = Some(Instant::now() + Duration::from_secs(wait_s as u64));
+                                    state = ConnState::Reconnecting {
+                                        gate_id: next_gate,
+                                        gate_name: core::resolve_gate_name(next_gate, None),
+                                        attempt,
+                                        retry_in_s: wait_s,
+                                        reason: err,
+                                    };
+                                }
                             } else {
                                 core::queue_diagnostic_report("connect_error");
                                 if active.is_none() {
@@ -1206,15 +1232,33 @@ pub(crate) fn run() -> i32 {
                         } else {
                             gate_id
                         };
-                        let wait_s = backoff_secs(attempt);
-                        retry_at = Some(Instant::now() + Duration::from_secs(wait_s as u64));
-                        state = ConnState::Reconnecting {
-                            gate_id: next_gate,
-                            gate_name: core::resolve_gate_name(next_gate, None),
-                            attempt,
-                            retry_in_s: wait_s,
-                            reason: detail,
-                        };
+                        if attempt >= 5
+                            && Settings::load().use_sandbox_probe()
+                            && !matches!(ks.status(), KsStatus::Armed { .. })
+                        {
+                            core::log_line(
+                                "engine exited 5x; pausing TUN loop for background sandbox probe",
+                            );
+                            desired = DesiredState::Off;
+                            let _ = desired.save();
+                            retry_at = None;
+                            next_sandbox_at = Instant::now() + Duration::from_secs(10);
+                            state = ConnState::Disconnected {
+                                last_error: Some(format!(
+                                    "Пауза после 5 сбоев · автотест в песочнице: {detail}"
+                                )),
+                            };
+                        } else {
+                            let wait_s = backoff_secs(attempt);
+                            retry_at = Some(Instant::now() + Duration::from_secs(wait_s as u64));
+                            state = ConnState::Reconnecting {
+                                gate_id: next_gate,
+                                gate_name: core::resolve_gate_name(next_gate, None),
+                                attempt,
+                                retry_in_s: wait_s,
+                                reason: detail,
+                            };
+                        }
                     } else {
                         state = ConnState::Disconnected {
                             last_error: Some(detail),
@@ -1373,6 +1417,14 @@ pub(crate) fn run() -> i32 {
                         }
                     }
                 }
+                SupMsg::SandboxDone {
+                    ok: _ok,
+                    auth_rejected,
+                } => {
+                    sandbox_in_flight = false;
+                    let delay_s = if auth_rejected { 600 } else { 180 };
+                    next_sandbox_at = Instant::now() + Duration::from_secs(delay_s);
+                }
                 SupMsg::Quit => {
                     desired = DesiredState::Off;
                     let _ = desired.save();
@@ -1445,6 +1497,34 @@ pub(crate) fn run() -> i32 {
                     };
                     publish!();
                 }
+            }
+        }
+
+        // Background non-hijacking sandbox probe while disconnected.
+        if !sandbox_in_flight
+            && active.is_none()
+            && !connect_in_flight
+            && retry_at.is_none()
+            && matches!(desired, DesiredState::Off)
+            && matches!(state, ConnState::Disconnected { .. })
+            && Instant::now() >= next_sandbox_at
+        {
+            let st = Settings::load();
+            if st.use_sandbox_probe() && core::auth_headers().is_ok() {
+                sandbox_in_flight = true;
+                let gate_opt = st.last_gate;
+                let tx = sup_tx.clone();
+                std::thread::spawn(move || {
+                    let out = core::run_sandbox_probe(gate_opt);
+                    core::queue_diagnostic_report("sandbox_probe");
+                    core::flush_pending_report_async();
+                    let _ = tx.send(SupMsg::SandboxDone {
+                        ok: out.ok,
+                        auth_rejected: out.auth_rejected,
+                    });
+                });
+            } else {
+                next_sandbox_at = Instant::now() + Duration::from_secs(180);
             }
         }
     }

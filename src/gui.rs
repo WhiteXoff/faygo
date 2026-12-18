@@ -309,6 +309,7 @@ enum GuiEvent {
     Logs(Vec<String>),
     GatePings(std::collections::HashMap<i64, u32>),
     ReportResult(Result<String, String>),
+    DiagDone(Option<Result<String, String>>),
     #[cfg(windows)]
     UpdateStatus { busy: bool, msg: Option<String> },
     ActionError(Option<String>),
@@ -345,6 +346,7 @@ struct App {
     last_logs_poll: Instant,
     log_endpoint_buf: String,
     report_busy: bool,
+    diag_busy: bool,
     report_status: Option<(bool, String)>,
     tab: Tab,
     ctx: Arc<Mutex<Option<egui::Context>>>,
@@ -413,6 +415,7 @@ impl App {
             last_logs_poll: Instant::now() - Duration::from_secs(10),
             log_endpoint_buf,
             report_busy: false,
+            diag_busy: false,
             report_status: None,
             tab: Tab::Home,
             ctx: shared_ctx,
@@ -660,6 +663,16 @@ impl App {
                     hw
                 ));
             }
+            let diag_log = core::read_tail(&core::logs_dir().join("diag.log"), 20);
+            if !diag_log.is_empty() {
+                out.push("--- net diag ---".into());
+                out.extend(diag_log);
+            }
+            let sb_probe = core::read_tail(&core::logs_dir().join("sandbox.log"), 15);
+            if !sb_probe.is_empty() {
+                out.push("--- sandbox ---".into());
+                out.extend(sb_probe);
+            }
             let fg_log = core::read_tail(&core::logs_dir().join("faygo.log"), 45);
             if !fg_log.is_empty() {
                 out.push("--- faygo log ---".into());
@@ -718,7 +731,7 @@ impl App {
     }
 
     fn send_report_now(&mut self) {
-        if self.report_busy {
+        if self.report_busy || self.diag_busy {
             return;
         }
         self.report_busy = true;
@@ -726,6 +739,50 @@ impl App {
         self.spawn(|tx, _| {
             let r = core::send_diagnostic_report("manual", None);
             let _ = tx.send(GuiEvent::ReportResult(r));
+        });
+    }
+
+    fn run_diagnostics_now(&mut self) {
+        if self.diag_busy || self.report_busy {
+            return;
+        }
+        self.diag_busy = true;
+        self.report_status = Some((true, "Диагностика сети и 21 шлюза...".into()));
+        self.spawn(|tx, _| {
+            let _ = core::run_network_diagnostics();
+            let upload = if Settings::load().resolved_log_endpoint().is_some() {
+                let report = core::build_diagnostic_report("network_diag");
+                Some(core::send_diagnostic_report("network_diag", Some(&report)))
+            } else {
+                None
+            };
+            let _ = tx.send(GuiEvent::DiagDone(upload));
+        });
+    }
+
+    fn run_sandbox_now(&mut self) {
+        if self.diag_busy || self.report_busy {
+            return;
+        }
+        if !matches!(self.conn_state, ConnState::Disconnected { .. }) {
+            self.report_status = Some((
+                false,
+                "Песочница запускается только при отключённом основном VPN".into(),
+            ));
+            return;
+        }
+        self.diag_busy = true;
+        self.report_status = Some((true, "Тест в песочнице (без перехвата трафика)...".into()));
+        let gate_opt = self.settings.last_gate;
+        self.spawn(move |tx, _| {
+            let _ = core::run_sandbox_probe(gate_opt);
+            let upload = if Settings::load().resolved_log_endpoint().is_some() {
+                let report = core::build_diagnostic_report("sandbox_manual");
+                Some(core::send_diagnostic_report("sandbox_manual", Some(&report)))
+            } else {
+                None
+            };
+            let _ = tx.send(GuiEvent::DiagDone(upload));
         });
     }
 
@@ -990,6 +1047,15 @@ impl App {
                     self.report_status = Some(match res {
                         Ok(msg) => (true, msg),
                         Err(e) => (false, e),
+                    });
+                }
+                GuiEvent::DiagDone(upload) => {
+                    self.diag_busy = false;
+                    self.refresh_logs();
+                    self.report_status = Some(match upload {
+                        Some(Ok(msg)) => (true, format!("Диагностика готова · {msg}")),
+                        Some(Err(e)) => (false, format!("Диагностика в логах · загрузка: {e}")),
+                        None => (true, "Диагностика сохранена в Логи".into()),
                     });
                 }
                 #[cfg(windows)]
@@ -2118,8 +2184,22 @@ impl App {
                         } else {
                             "Отправить логи"
                         };
-                        if ui.add_enabled(!self.report_busy, egui::Button::new(send_lbl)).clicked() {
+                        if ui
+                            .add_enabled(!self.report_busy && !self.diag_busy, egui::Button::new(send_lbl))
+                            .clicked()
+                        {
                             self.send_report_now();
+                        }
+                        let diag_lbl = if self.diag_busy {
+                            "Проверка..."
+                        } else {
+                            "Диагностика"
+                        };
+                        if ui
+                            .add_enabled(!self.diag_busy && !self.report_busy, egui::Button::new(diag_lbl))
+                            .clicked()
+                        {
+                            self.run_diagnostics_now();
                         }
                         let copied_recent = self
                             .logs_copied_at
@@ -2131,7 +2211,15 @@ impl App {
                             self.logs_copied_at = Some(Instant::now());
                         }
                         if ui.button("Очистить").clicked() {
-                            for name in ["faygo.log", "sing-box.log", "sing-box.stderr"] {
+                            for name in [
+                                "faygo.log",
+                                "diag.log",
+                                "sandbox.log",
+                                "sandbox-sing-box.log",
+                                "sandbox.stderr",
+                                "sing-box.log",
+                                "sing-box.stderr",
+                            ] {
                                 let _ = std::fs::write(core::logs_dir().join(name), "");
                             }
                             self.log_lines.clear();
@@ -2283,6 +2371,17 @@ impl App {
                             self.settings.auto_send_logs = Some(auto_send);
                             let _ = Settings::save_key("auto_send_logs", Value::Bool(auto_send));
                         }
+                        let mut auto_sandbox = self.settings.use_sandbox_probe();
+                        if ui
+                            .checkbox(
+                                &mut auto_sandbox,
+                                "Фоновый тест в песочнице при сбое (без перехвата трафика)",
+                            )
+                            .changed()
+                        {
+                            self.settings.sandbox_probe = Some(auto_sandbox);
+                            let _ = Settings::save_key("sandbox_probe", Value::Bool(auto_sandbox));
+                        }
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("URL сборщика:").size(12.0).color(MUTED));
                             ui.add(
@@ -2311,8 +2410,24 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             let send_lbl = if self.report_busy { "Отправка..." } else { "Отправить сейчас" };
-                            if ui.add_enabled(!self.report_busy, egui::Button::new(send_lbl)).clicked() {
+                            if ui
+                                .add_enabled(!self.report_busy && !self.diag_busy, egui::Button::new(send_lbl))
+                                .clicked()
+                            {
                                 self.send_report_now();
+                            }
+                            let diag_lbl = if self.diag_busy { "Проверка..." } else { "Диагностика сети" };
+                            if ui
+                                .add_enabled(!self.diag_busy && !self.report_busy, egui::Button::new(diag_lbl))
+                                .clicked()
+                            {
+                                self.run_diagnostics_now();
+                            }
+                            if ui
+                                .add_enabled(!self.diag_busy && !self.report_busy, egui::Button::new("Тест в песочнице"))
+                                .clicked()
+                            {
+                                self.run_sandbox_now();
                             }
                             if let Some((ok, msg)) = &self.report_status {
                                 ui.label(

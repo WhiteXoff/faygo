@@ -27,6 +27,8 @@ USAGE:
   faygo always-on status|on|off
   faygo import <file> save manual sing-box config as profile
   faygo list          list saved profiles
+  faygo diag          run network + gate TCP/443 diagnostics (add --send to upload)
+  faygo sandbox       run isolated no-hijack sing-box probe (add --send to upload)
   faygo api <path>    raw GET /api/v1<path>
 
 Env override: FAYGO_TOKEN. Auth stored in ~/.config/faygo/auth.json (0600).
@@ -424,6 +426,39 @@ fn cmd_api(path: &str) -> i32 {
     }
 }
 
+fn cmd_diag(args: &[String]) -> i32 {
+    let summary = core::run_network_diagnostics();
+    println!("{summary}");
+    if args.iter().any(|a| a == "--send") {
+        let report = core::build_diagnostic_report("cli_diag");
+        match core::send_diagnostic_report("cli_diag", Some(&report)) {
+            Ok(msg) => println!("\nupload: {msg}"),
+            Err(e) => {
+                eprintln!("\nupload failed: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn cmd_sandbox(args: &[String]) -> i32 {
+    let gate = Settings::load().last_gate;
+    let out = core::run_sandbox_probe(gate);
+    println!("{}", out.summary);
+    if args.iter().any(|a| a == "--send") {
+        let report = core::build_diagnostic_report("cli_sandbox");
+        match core::send_diagnostic_report("cli_sandbox", Some(&report)) {
+            Ok(msg) => println!("upload: {msg}"),
+            Err(e) => {
+                eprintln!("upload failed: {e}");
+                return 1;
+            }
+        }
+    }
+    if out.ok { 0 } else { 1 }
+}
+
 pub(crate) fn dispatch(args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()).unwrap_or("") {
         "token" => cmd_token(&args[1..]),
@@ -443,6 +478,8 @@ pub(crate) fn dispatch(args: &[String]) -> i32 {
             }
         },
         "list" => cmd_list(),
+        "diag" => cmd_diag(&args[1..]),
+        "sandbox" => cmd_sandbox(&args[1..]),
         "api" => match args.get(1) {
             Some(p) => cmd_api(p),
             None => {
